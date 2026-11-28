@@ -3,7 +3,7 @@ import logging
 import os
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from threading import Lock, Thread
+from threading import Thread
 from zoneinfo import ZoneInfo
 
 import requests
@@ -63,7 +63,6 @@ def build_sb_headers() -> dict:
     return headers
 
 
-state_lock = Lock()
 active_session_id: str | None = None
 active_session_end: datetime | None = None
 
@@ -593,10 +592,9 @@ async def sync_current_block_on_startup(
             existing_open = db_get_open_session()
             if not existing_open or existing_open.get("session_id") != sess_id:
                 db_open_session_until(sess_id, start_dt, end_dt)
-            with state_lock:
-                triggered_starts.add(start_key)
-                active_session_id = sess_id
-                active_session_end = end_dt
+            triggered_starts.add(start_key)
+            active_session_id = sess_id
+            active_session_end = end_dt
             logger.info("Auto-synced active camp on startup: %s until %s", sess_id, end_dt)
 
 
@@ -605,8 +603,7 @@ async def scheduler_loop(app: Application):
     triggered_starts: set[str] = set()
     triggered_ends: set[str] = set()
 
-    with state_lock:
-        await sync_current_block_on_startup(app, triggered_starts, triggered_ends)
+    await sync_current_block_on_startup(app, triggered_starts, triggered_ends)
 
     logger.info(
         "Automatic 3h camp scheduler running on Cairo time: %s",
@@ -617,9 +614,8 @@ async def scheduler_loop(app: Application):
         now = now_cairo()
         date_key = now.strftime("%Y-%m-%d")
 
-        with state_lock:
-            triggered_starts = {k for k in triggered_starts if k.startswith(date_key)}
-            triggered_ends = {k for k in triggered_ends if k.startswith(date_key)}
+        triggered_starts = {k for k in triggered_starts if k.startswith(date_key)}
+        triggered_ends = {k for k in triggered_ends if k.startswith(date_key)}
 
         for sh, sm, eh, em, title in BLOCKS_3H:
             start_dt, end_dt = resolve_block_window(now, sh, sm, eh, em)
@@ -632,10 +628,9 @@ async def scheduler_loop(app: Application):
                 if not existing_open or existing_open.get("session_id") != sess_id:
                     db_open_session_until(sess_id, start_dt, end_dt)
 
-                with state_lock:
-                    triggered_starts.add(start_key)
-                    active_session_id = sess_id
-                    active_session_end = end_dt
+                triggered_starts.add(start_key)
+                active_session_id = sess_id
+                active_session_end = end_dt
 
                 keyboard = InlineKeyboardMarkup(
                     [
@@ -661,11 +656,10 @@ async def scheduler_loop(app: Application):
                 and end_key not in triggered_ends
             ):
                 sess_id = f"camp_{start_dt.strftime('%Y%m%d_%H%M')}"
-                with state_lock:
-                    triggered_ends.add(end_key)
-                    if active_session_id == sess_id:
-                        active_session_id = None
-                        active_session_end = None
+                triggered_ends.add(end_key)
+                if active_session_id == sess_id:
+                    active_session_id = None
+                    active_session_end = None
 
                 results = db_close_and_score(sess_id, SESSION_POINTS)
                 await app.bot.send_message(
@@ -700,10 +694,14 @@ async def run_bot_async():
     )
     logger.info("Polling is active. Starting scheduler loop...")
 
+    stop_event = asyncio.Event()
+    sched_task = asyncio.create_task(scheduler_loop(app))
+
     try:
-        await asyncio.gather(scheduler_loop(app))
+        await stop_event.wait()
     finally:
         logger.info("Stopping bot...")
+        sched_task.cancel()
         if app.updater.running:
             await app.updater.stop()
         await app.stop()
