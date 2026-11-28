@@ -451,7 +451,7 @@ BLOCKS_3H = [
     (11, 20, 14, 20, "معسكر الظهيرة (2)"),
     (14, 40, 17, 40, "معسكر العصر (3)"),
     (18, 0, 21, 0, "معسكر المغرب (4)"),
-    (21, 20, 0, 20, "معسكر العشاء (5)"),
+    (21, 15, 0, 15, "معسكر العشاء (5)"),
     (0, 40, 3, 40, "سهرة الليل (6)"),
     (4, 0, 7, 0, "سهرة الفجر (7)"),
 ]
@@ -764,9 +764,14 @@ async def scheduler_loop(app: Application):
     while True:
         now = now_cairo()
         date_key = now.strftime("%Y-%m-%d")
+        yesterday_key = (now - timedelta(days=1)).strftime("%Y-%m-%d")
 
-        triggered_starts = {k for k in triggered_starts if k.startswith(date_key)}
-        triggered_ends = {k for k in triggered_ends if k.startswith(date_key)}
+        triggered_starts = {
+            k for k in triggered_starts if k.startswith((date_key, yesterday_key))
+        }
+        triggered_ends = {
+            k for k in triggered_ends if k.startswith((date_key, yesterday_key))
+        }
         sent_daily_reports = {k for k in sent_daily_reports if k.startswith(date_key)}
 
         report_trigger_dt = now.replace(
