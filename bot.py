@@ -25,8 +25,9 @@ logger = logging.getLogger(__name__)
 
 CAIRO_TZ = ZoneInfo("Africa/Cairo")
 
-DEFAULT_BOT_TOKEN = "8538556421:AAGXrmcdKAJj7fFhnQkrLjv6HIOwqLw8FL8"
-TOKEN = (os.getenv("BOT_TOKEN") or DEFAULT_BOT_TOKEN).strip()
+TOKEN = (os.getenv("BOT_TOKEN") or "").strip()
+if not TOKEN:
+    raise RuntimeError("BOT_TOKEN environment variable is required.")
 
 CHAT_ID = int((os.getenv("TARGET_CHAT_ID") or os.getenv("CHAT_ID") or "-1003936235079").strip())
 
@@ -45,12 +46,20 @@ ADMIN_USER_IDS = {
     if x.strip().isdigit()
 }
 
-SB_HEADERS = {
-    "apikey": SUPABASE_KEY,
-    "Authorization": f"Bearer {SUPABASE_KEY}",
-    "Content-Type": "application/json",
-    "Prefer": "resolution=merge-duplicates,return=representation",
-}
+
+def build_sb_headers() -> dict:
+    headers = {
+        "Content-Type": "application/json",
+        "Prefer": "resolution=merge-duplicates,return=representation",
+    }
+    if SUPABASE_KEY:
+        headers["apikey"] = SUPABASE_KEY
+        # مفاتيح sb_secret_ تعمل كـ apikey وBearer في REST API؛ نضعها في كليهما بأمان
+        headers["Authorization"] = f"Bearer {SUPABASE_KEY}"
+    return headers
+
+
+SB_HEADERS = build_sb_headers()
 
 state_lock = Lock()
 active_session_id: str | None = None
@@ -85,15 +94,19 @@ def sb_enabled() -> bool:
 
 def sb_req(method: str, path: str, *, params=None, json=None):
     if not sb_enabled():
+        logger.warning("Supabase is disabled: missing SUPABASE_URL or SUPABASE_KEY.")
         return None
+    url = f"{SUPABASE_URL}/rest/v1/{path.lstrip('/')}"
     resp = requests.request(
         method=method,
-        url=f"{SUPABASE_URL}/rest/v1/{path.lstrip('/')}",
+        url=url,
         headers=SB_HEADERS,
         params=params,
         json=json,
         timeout=20,
     )
+    if not resp.ok:
+        logger.error("Supabase %s %s -> %s: %s", method, url, resp.status_code, resp.text[:400])
     resp.raise_for_status()
     return resp.json() if resp.text else None
 
@@ -317,12 +330,21 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message or not update.effective_user:
         return
     if update.effective_chat.type == "private":
-        open_sess = db_get_open_session()
-        status_line = (
-            f"🟢 <b>حالة المعسكر الآن:</b> مفتوح (<code>{open_sess['session_id']}</code>)"
-            if open_sess
-            else "⚪ <b>حالة المعسكر الآن:</b> لا يوجد معسكر مفتوح حاليًا؛ يُفتح تلقائيًا في مواعيده."
-        )
+        open_sess = None
+        db_error = False
+        try:
+            open_sess = db_get_open_session()
+        except Exception as e:
+            logger.error("cmd_start db error: %s", e)
+            db_error = True
+
+        if db_error:
+            status_line = "⚠️ <b>حالة المعسكر الآن:</b> تعذر التحقق من قاعدة البيانات مؤقتًا."
+        elif open_sess:
+            status_line = f"🟢 <b>حالة المعسكر الآن:</b> مفتوح (<code>{open_sess['session_id']}</code>)"
+        else:
+            status_line = "⚪ <b>حالة المعسكر الآن:</b> لا يوجد معسكر مفتوح حاليًا؛ يُفتح تلقائيًا في مواعيده."
+
         welcome = (
             "أهلاً بكِ في بوت المتابعة الخاص بدكتور عمر جمال 🌿✨\n\n"
             f"{status_line}\n"
@@ -382,7 +404,12 @@ async def cmd_test_close(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     global active_session_id
-    open_sess = db_get_open_session()
+    open_sess = None
+    try:
+        open_sess = db_get_open_session()
+    except Exception as e:
+        logger.error("cmd_test_close db error: %s", e)
+
     with state_lock:
         sess_to_close = active_session_id or (open_sess["session_id"] if open_sess else None)
         active_session_id = None
@@ -391,7 +418,12 @@ async def cmd_test_close(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("لا توجد جلسة مفتوحة لإغلاقها.")
         return
 
-    results = db_close_and_score(sess_to_close, SESSION_POINTS)
+    try:
+        results = db_close_and_score(sess_to_close, SESSION_POINTS)
+    except Exception as e:
+        await update.message.reply_text(f"خطأ في إغلاق الجلسة بـ Supabase: {e}")
+        return
+
     await context.bot.send_message(
         chat_id=CHAT_ID,
         text=build_break_msg("☕ <b>انتهت الجلسة - وقت البريك!</b> 🌿✨", results),
@@ -405,7 +437,14 @@ async def on_join_btn(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if not query or not query.from_user:
         return
-    open_sess = db_get_open_session()
+
+    try:
+        open_sess = db_get_open_session()
+    except Exception as e:
+        logger.error("on_join_btn db error: %s", e)
+        await query.answer("تعذر التحقق من الجلسة حاليًا، حاولي مرة أخرى.", show_alert=True)
+        return
+
     if not open_sess:
         await query.answer("لا يوجد معسكر مفتوح الآن.", show_alert=True)
         return
@@ -425,12 +464,18 @@ async def on_my_task_btn(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if not query or not query.from_user:
         return
-    open_sess = db_get_open_session()
-    if not open_sess:
-        await query.answer("لا يوجد معسكر مفتوح حاليًا.", show_alert=True)
+
+    try:
+        open_sess = db_get_open_session()
+        if not open_sess:
+            await query.answer("لا يوجد معسكر مفتوح حاليًا.", show_alert=True)
+            return
+        task_text = db_get_user_task(open_sess["session_id"], query.from_user.id)
+    except Exception as e:
+        logger.error("on_my_task_btn db error: %s", e)
+        await query.answer("تعذر جلب تاسكك حاليًا.", show_alert=True)
         return
 
-    task_text = db_get_user_task(open_sess["session_id"], query.from_user.id)
     if task_text:
         await query.answer(f"تاسكك: {task_text}", show_alert=True)
     else:
@@ -441,7 +486,14 @@ async def on_my_points_btn(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if not query or not query.from_user:
         return
-    pts = db_get_user_points(query.from_user.id)
+
+    try:
+        pts = db_get_user_points(query.from_user.id)
+    except Exception as e:
+        logger.error("on_my_points_btn db error: %s", e)
+        await query.answer("تعذر جلب نقاطك حاليًا.", show_alert=True)
+        return
+
     await query.answer(f"إجمالي نقاطك الحالية: {pts} نقطة", show_alert=True)
 
 
@@ -452,7 +504,13 @@ async def on_private_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if text.startswith("/"):
         return
 
-    open_sess = db_get_open_session()
+    try:
+        open_sess = db_get_open_session()
+    except Exception as e:
+        logger.error("on_private_task db error: %s", e)
+        await update.message.reply_text("تعذر التحقق من الجلسة حاليًا.")
+        return
+
     if not open_sess:
         await update.message.reply_text(
             "لا يوجد معسكر مفتوح الآن لتسجيل تاسك.",
@@ -461,13 +519,19 @@ async def on_private_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     user = update.effective_user
-    ok = db_register_task(
-        session_id=open_sess["session_id"],
-        user_id=user.id,
-        username=user.username,
-        full_name=user.full_name,
-        task_text=text,
-    )
+    try:
+        ok = db_register_task(
+            session_id=open_sess["session_id"],
+            user_id=user.id,
+            username=user.username,
+            full_name=user.full_name,
+            task_text=text,
+        )
+    except Exception as e:
+        logger.error("db_register_task error: %s", e)
+        await update.message.reply_text("حدث خطأ أثناء تسجيل التاسك في قاعدة البيانات.")
+        return
+
     if ok:
         await update.message.reply_text(
             f"✅ تم تسجيل تاسكك بنجاح في المعسكر:\n• {text}\n\n"
@@ -482,7 +546,7 @@ async def scheduler_loop(app: Application):
     global active_session_id
     sent_slots: set[str] = set()
     now_c = now_cairo()
-    logger.info(f"Bot running on Cairo time: {now_c.strftime('%Y-%m-%d %H:%M:%S')}")
+    logger.info("Bot running on Cairo time: %s", now_c.strftime("%Y-%m-%d %H:%M:%S"))
 
     while True:
         now = now_cairo()
@@ -505,7 +569,7 @@ async def scheduler_loop(app: Application):
                     try:
                         db_open_session(sess_id, hours=3)
                     except Exception as e:
-                        logger.error(f"Supabase open session error: {e}")
+                        logger.error("Supabase open session error: %s", e)
 
                     with state_lock:
                         active_session_id = sess_id
@@ -526,16 +590,19 @@ async def scheduler_loop(app: Application):
                         active_session_id = None
 
                     if not sess_to_close:
-                        open_sess = db_get_open_session()
-                        if open_sess:
-                            sess_to_close = open_sess["session_id"]
+                        try:
+                            open_sess = db_get_open_session()
+                            if open_sess:
+                                sess_to_close = open_sess["session_id"]
+                        except Exception as e:
+                            logger.error("Supabase get open session on break error: %s", e)
 
                     results = None
                     if sess_to_close:
                         try:
                             results = db_close_and_score(sess_to_close, SESSION_POINTS)
                         except Exception as e:
-                            logger.error(f"Supabase close session error: {e}")
+                            logger.error("Supabase close session error: %s", e)
 
                     await app.bot.send_message(
                         chat_id=CHAT_ID,
