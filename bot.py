@@ -393,6 +393,7 @@ def db_get_daily_top_users(target_day: datetime, limit: int = 5) -> list[dict]:
                 users_map[int(u["user_id"])] = u
 
     totals_by_user: dict[int, dict] = {}
+    current_now = now_cairo()
     for p in participants:
         joined_dt = parse_dt_cairo(p.get("joined_at"))
         if not joined_dt or not (day_start <= joined_dt < day_end):
@@ -401,7 +402,7 @@ def db_get_daily_top_users(target_day: datetime, limit: int = 5) -> list[dict]:
         uid = int(p["user_id"])
         sid = p.get("session_id") or ""
         ends_dt = ends_by_session.get(sid) or min(day_end, joined_dt + timedelta(hours=3))
-        effective_end = min(ends_dt, now_cairo()) if ends_dt > now_cairo() else ends_dt
+        effective_end = min(ends_dt, current_now) if ends_dt > current_now else ends_dt
         mins = max(1, int((effective_end - joined_dt).total_seconds() // 60))
 
         u = users_map.get(uid, {})
@@ -711,6 +712,23 @@ async def scheduler_loop(app: Application):
     sent_daily_reports: set[str] = set()
 
     await sync_current_block_on_startup(app, triggered_starts, triggered_ends)
+
+    now_init = now_cairo()
+    midnight_today = now_init.replace(hour=0, minute=0, second=0, microsecond=0)
+    report_trigger_init = now_init.replace(
+        hour=DAILY_REPORT_HOUR,
+        minute=DAILY_REPORT_MINUTE,
+        second=0,
+        microsecond=0,
+    )
+    if (
+        DAILY_REPORT_HOUR == 0
+        and DAILY_REPORT_MINUTE == 0
+        and now_init > midnight_today
+    ):
+        sent_daily_reports.add(f"{now_init.strftime('%Y-%m-%d')}_daily_top5")
+    elif now_init > report_trigger_init:
+        sent_daily_reports.add(f"{now_init.strftime('%Y-%m-%d')}_daily_top5")
 
     logger.info(
         "Automatic 3h camp scheduler running on Cairo time: %s",
