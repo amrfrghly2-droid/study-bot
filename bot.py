@@ -152,6 +152,19 @@ def sb_req(method: str, path: str, *, params=None, json=None):
         return None
 
 
+async def is_allowed_member(user_id: int, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    if user_id in ADMIN_USER_IDS:
+        return True
+    try:
+        member = await context.bot.get_chat_member(chat_id=CHAT_ID, user_id=user_id)
+        return member.status in ("member", "administrator", "creator", "restricted")
+    except Exception as exc:
+        logger.warning(
+            "Failed to verify membership for %s in %s: %s", user_id, CHAT_ID, exc
+        )
+        return False
+
+
 def db_open_session_until(session_id: str, start_dt: datetime, end_dt: datetime) -> bool:
     if not sb_enabled():
         return False
@@ -558,6 +571,13 @@ async def on_join_btn(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not query or not query.from_user:
         return
 
+    if not await is_allowed_member(query.from_user.id, context):
+        await query.answer(
+            "عذرًا، هذا البوت مخصص للمشتركين في المتابعة فقط.",
+            show_alert=True,
+        )
+        return
+
     open_sess = db_get_open_session()
     if not open_sess:
         await query.answer("لا يوجد معسكر مفتوح الآن.", show_alert=True)
@@ -631,6 +651,13 @@ async def on_private_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if text.startswith("/"):
         return
 
+    user = update.effective_user
+    if not user or not await is_allowed_member(user.id, context):
+        await update.message.reply_text(
+            "عذرًا، تسجيل التاسكات متاح للمشتركين المسجلين في المتابعة فقط."
+        )
+        return
+
     open_sess = db_get_open_session()
     if not open_sess:
         await update.message.reply_text(
@@ -639,7 +666,6 @@ async def on_private_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    user = update.effective_user
     info = db_register_task(
         session_id=open_sess["session_id"],
         user_id=user.id,
