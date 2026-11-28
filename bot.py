@@ -44,6 +44,8 @@ SUPABASE_URL = SUPABASE_URL.rstrip("/")
 
 SUPABASE_KEY = (os.getenv("SUPABASE_KEY") or "").strip()
 SESSION_POINTS = int((os.getenv("SESSION_POINTS") or "10").strip())
+DAILY_REPORT_HOUR = int((os.getenv("DAILY_REPORT_HOUR") or "0").strip())
+DAILY_REPORT_MINUTE = int((os.getenv("DAILY_REPORT_MINUTE") or "0").strip())
 ADMIN_USER_IDS = {
     int(x.strip())
     for x in (os.getenv("ADMIN_USER_IDS") or "").split(",")
@@ -351,6 +353,85 @@ def db_close_and_score(session_id: str, points_earned: int):
     return results
 
 
+def db_get_daily_top_users(target_day: datetime, limit: int = 5) -> list[dict]:
+    if not sb_enabled():
+        return []
+
+    day_start = target_day.replace(hour=0, minute=0, second=0, microsecond=0)
+    day_end = day_start + timedelta(days=1)
+
+    participants = sb_req(
+        "GET",
+        "session_participants",
+        params={"select": "session_id,user_id,joined_at"},
+    )
+    if not isinstance(participants, list) or not participants:
+        return []
+
+    sessions = sb_req(
+        "GET",
+        "sessions",
+        params={"select": "session_id,ends_at"},
+    )
+    ends_by_session: dict[str, datetime] = {}
+    if isinstance(sessions, list):
+        for s in sessions:
+            sid = s.get("session_id")
+            edt = parse_dt_cairo(s.get("ends_at"))
+            if sid and edt:
+                ends_by_session[sid] = edt
+
+    users_rows = sb_req(
+        "GET",
+        "users",
+        params={"select": "user_id,username,full_name,points"},
+    )
+    users_map: dict[int, dict] = {}
+    if isinstance(users_rows, list):
+        for u in users_rows:
+            if "user_id" in u:
+                users_map[int(u["user_id"])] = u
+
+    totals_by_user: dict[int, dict] = {}
+    for p in participants:
+        joined_dt = parse_dt_cairo(p.get("joined_at"))
+        if not joined_dt or not (day_start <= joined_dt < day_end):
+            continue
+
+        uid = int(p["user_id"])
+        sid = p.get("session_id") or ""
+        ends_dt = ends_by_session.get(sid) or min(day_end, joined_dt + timedelta(hours=3))
+        effective_end = min(ends_dt, now_cairo()) if ends_dt > now_cairo() else ends_dt
+        mins = max(1, int((effective_end - joined_dt).total_seconds() // 60))
+
+        u = users_map.get(uid, {})
+        name = (
+            u.get("full_name")
+            or (f"@{u['username']}" if u.get("username") else None)
+            or str(uid)
+        )
+        total_pts = int(u.get("points", 0))
+
+        if uid not in totals_by_user:
+            totals_by_user[uid] = {
+                "user_id": uid,
+                "name": name,
+                "minutes": 0,
+                "sessions_count": 0,
+                "total_points": total_pts,
+            }
+        totals_by_user[uid]["minutes"] += mins
+        totals_by_user[uid]["sessions_count"] += 1
+        totals_by_user[uid]["total_points"] = total_pts
+
+    ranked = sorted(
+        totals_by_user.values(),
+        key=lambda item: (item["minutes"], item["total_points"]),
+        reverse=True,
+    )
+    return ranked[:limit]
+
+
 BLOCKS_3H = [
     (8, 0, 11, 0, "المعسكر الصباحي (1)"),
     (11, 20, 14, 20, "معسكر الظهيرة (2)"),
@@ -404,6 +485,31 @@ def build_camp_end_msg(title: str, results: list[dict] | None) -> str:
     return (
         f"☕ <b>انتهى {title} - وقت البريك والنتائج!</b> 🌿✨{extra}\n\n"
         "🤲 اللهم إني أستودعك ما قرأت وما حفظت فردّه إليّ عند حاجتي إليه.\n"
+        "ﷺ صلوا على النبي ﷺ"
+    )
+
+
+def build_daily_top5_msg(day_dt: datetime, top_users: list[dict]) -> str:
+    medals = ["🥇", "🥈", "🥉", "4️⃣", "5️⃣"]
+    date_str = day_dt.strftime("%Y-%m-%d")
+
+    if not top_users:
+        body = "• لم تُسجّل مشاركات كافية في معسكرات اليوم بعد؛ غدًا فرصة جديدة للتصدر!"
+    else:
+        lines = []
+        for idx, u in enumerate(top_users[:5]):
+            medal = medals[idx] if idx < len(medals) else f"{idx + 1}."
+            dur_str = format_duration_ar(u["minutes"])
+            lines.append(
+                f"{medal} <b>{u['name']}</b> — ⏱️ <b>{dur_str}</b> | 🏆 النقاط: <b>{u['total_points']}</b>"
+            )
+        body = "\n".join(lines)
+
+    return (
+        f"🌟 <b>أبطال الالتزام اليومي (أعلى 5) — {date_str}</b> 🌟\n"
+        "الاستمرارية اليومية تصنع الفارق الكبير بإذن الله، وكل دقيقة مذاكرة تُبنى عليها قمة التفوق! 💪📚\n\n"
+        f"{body}\n\n"
+        "✨ تحية لكل من التزمت وحاولت وأكملت، ومعسكر جديد بانتظار أبطال اليوم الجديد!\n"
         "ﷺ صلوا على النبي ﷺ"
     )
 
@@ -602,6 +708,7 @@ async def scheduler_loop(app: Application):
     global active_session_id, active_session_end
     triggered_starts: set[str] = set()
     triggered_ends: set[str] = set()
+    sent_daily_reports: set[str] = set()
 
     await sync_current_block_on_startup(app, triggered_starts, triggered_ends)
 
@@ -616,6 +723,30 @@ async def scheduler_loop(app: Application):
 
         triggered_starts = {k for k in triggered_starts if k.startswith(date_key)}
         triggered_ends = {k for k in triggered_ends if k.startswith(date_key)}
+        sent_daily_reports = {k for k in sent_daily_reports if k.startswith(date_key)}
+
+        report_trigger_dt = now.replace(
+            hour=DAILY_REPORT_HOUR,
+            minute=DAILY_REPORT_MINUTE,
+            second=0,
+            microsecond=0,
+        )
+        daily_key = f"{date_key}_daily_top5"
+        if now >= report_trigger_dt and daily_key not in sent_daily_reports:
+            target_day = (
+                now - timedelta(days=1)
+                if (DAILY_REPORT_HOUR == 0 and DAILY_REPORT_MINUTE == 0)
+                else now
+            )
+            top_users = db_get_daily_top_users(target_day, limit=5)
+            await app.bot.send_message(
+                chat_id=CHAT_ID,
+                text=build_daily_top5_msg(target_day, top_users),
+                parse_mode="HTML",
+                disable_web_page_preview=True,
+            )
+            sent_daily_reports.add(daily_key)
+            logger.info("Sent daily top-5 report for %s", target_day.strftime("%Y-%m-%d"))
 
         for sh, sm, eh, em, title in BLOCKS_3H:
             start_dt, end_dt = resolve_block_window(now, sh, sm, eh, em)
