@@ -701,7 +701,7 @@ async def run_bot_async():
     logger.info("Polling is active. Starting scheduler loop...")
 
     try:
-        await scheduler_loop(app)
+        await asyncio.gather(scheduler_loop(app))
     finally:
         logger.info("Stopping bot...")
         if app.updater.running:
