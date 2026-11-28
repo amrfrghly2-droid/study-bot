@@ -562,7 +562,6 @@ async def on_private_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 def resolve_block_window(now: datetime, sh: int, sm: int, eh: int, em: int):
-    """ترجع (start_dt, end_dt) لأي فترة 3 ساعات حتى لو عبرت منتصف الليل."""
     start_dt = now.replace(hour=sh, minute=sm, second=0, microsecond=0)
     end_dt = now.replace(hour=eh, minute=em, second=0, microsecond=0)
 
@@ -577,7 +576,6 @@ def resolve_block_window(now: datetime, sh: int, sm: int, eh: int, em: int):
 async def sync_current_block_on_startup(
     app: Application, triggered_starts: set[str], triggered_ends: set[str]
 ):
-    """يضبط الجلسة الجارية فقط دون إرسال رسائل إغلاق لفترات قديمة سابقة لوقت التشغيل."""
     global active_session_id, active_session_end
     now = now_cairo()
 
@@ -688,6 +686,7 @@ async def post_init(app: Application):
 
 
 def main():
+    logger.info("Building Telegram Application...")
     app = Application.builder().token(TOKEN).post_init(post_init).build()
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CallbackQueryHandler(on_join_btn, pattern="^join_session$"))
@@ -698,7 +697,11 @@ def main():
             filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, on_private_task
         )
     )
-    app.run_polling(drop_pending_updates=True)
+    logger.info("Starting polling loop...")
+    app.run_polling(
+        allowed_updates=Update.ALL_TYPES,
+        drop_pending_updates=False,
+    )
 
 
 if __name__ == "__main__":
