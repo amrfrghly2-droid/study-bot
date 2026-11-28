@@ -1,7 +1,7 @@
 import asyncio
 import logging
 import os
-from datetime import datetime, time, timedelta
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Lock, Thread
 from zoneinfo import ZoneInfo
@@ -340,7 +340,9 @@ def db_close_and_score(session_id: str, points_earned: int):
             {
                 "name": name,
                 "task_text": p["task_text"],
-                "duration_label": format_duration_ar(duration_mins) if duration_mins else "مدة الجلسة",
+                "duration_label": (
+                    format_duration_ar(duration_mins) if duration_mins else "مدة الجلسة"
+                ),
                 "earned": points_earned,
                 "total_points": new_points,
             }
@@ -350,8 +352,6 @@ def db_close_and_score(session_id: str, points_earned: int):
     return results
 
 
-# فترات المعسكرات التلقائية (كل معسكر 3 ساعات على مدار 24 ساعة بتوقيت القاهرة)
-# (ساعة_البداية, دقيقة_البداية, ساعة_النهاية, دقيقة_النهاية, عنوان_الفترة)
 BLOCKS_3H = [
     (8, 0, 11, 0, "المعسكر الصباحي (1)"),
     (11, 20, 14, 20, "معسكر الظهيرة (2)"),
@@ -497,7 +497,9 @@ async def on_my_task_btn(update: Update, context: ContextTypes.DEFAULT_TYPE):
         extra_info = ""
         if ends_dt:
             rem_mins = max(0, int((ends_dt - now_cairo()).total_seconds() // 60))
-            extra_info = f" | ينتهي {ends_dt.strftime('%I:%M %p')} (متبقي {format_duration_ar(rem_mins)})"
+            extra_info = (
+                f" | ينتهي {ends_dt.strftime('%I:%M %p')} (متبقي {format_duration_ar(rem_mins)})"
+            )
         await query.answer(f"تاسكك: {part['task_text']}{extra_info}", show_alert=True)
     else:
         await query.answer("لم تسجلي تاسكًا في المعسكر الحالي بعد.", show_alert=True)
@@ -564,7 +566,6 @@ def resolve_block_window(now: datetime, sh: int, sm: int, eh: int, em: int):
     end_dt = now.replace(hour=eh, minute=em, second=0, microsecond=0)
 
     if (eh, em) <= (sh, sm):
-        # الفترة تعبر منتصف الليل (مثل 21:20 إلى 00:20 أو 00:40 إلى 03:40)
         if now.hour < sh or (now.hour == sh and now.minute < sm):
             start_dt = start_dt - timedelta(days=1)
         else:
@@ -572,22 +573,33 @@ def resolve_block_window(now: datetime, sh: int, sm: int, eh: int, em: int):
     return start_dt, end_dt
 
 
-async def sync_current_block_on_startup(app: Application):
-    """إذا بدأ البوت أثناء فترة معسكر جارية، يضمن وجود جلسة مفتوحة تلقائيًا بدون تدخل يدوي."""
+async def sync_current_block_on_startup(
+    app: Application, triggered_starts: set[str], triggered_ends: set[str]
+):
+    """يضبط الجلسة الجارية فقط دون إرسال رسائل إغلاق لفترات قديمة سابقة لوقت التشغيل."""
     global active_session_id, active_session_end
     now = now_cairo()
+
     for sh, sm, eh, em, title in BLOCKS_3H:
         start_dt, end_dt = resolve_block_window(now, sh, sm, eh, em)
+        start_key = f"{start_dt.strftime('%Y-%m-%d_%H%M')}_start"
+        end_key = f"{end_dt.strftime('%Y-%m-%d_%H%M')}_end"
+
+        if now >= end_dt:
+            triggered_ends.add(end_key)
+            triggered_starts.add(start_key)
+            continue
+
         if start_dt <= now < end_dt:
             sess_id = f"camp_{start_dt.strftime('%Y%m%d_%H%M')}"
             existing_open = db_get_open_session()
             if not existing_open or existing_open.get("session_id") != sess_id:
                 db_open_session_until(sess_id, start_dt, end_dt)
             with state_lock:
+                triggered_starts.add(start_key)
                 active_session_id = sess_id
                 active_session_end = end_dt
             logger.info("Auto-synced active camp on startup: %s until %s", sess_id, end_dt)
-            return
 
 
 async def scheduler_loop(app: Application):
@@ -595,8 +607,13 @@ async def scheduler_loop(app: Application):
     triggered_starts: set[str] = set()
     triggered_ends: set[str] = set()
 
-    await sync_current_block_on_startup(app)
-    logger.info("Automatic 3h camp scheduler running on Cairo time: %s", now_cairo().strftime("%Y-%m-%d %H:%M:%S"))
+    with state_lock:
+        await sync_current_block_on_startup(app, triggered_starts, triggered_ends)
+
+    logger.info(
+        "Automatic 3h camp scheduler running on Cairo time: %s",
+        now_cairo().strftime("%Y-%m-%d %H:%M:%S"),
+    )
 
     while True:
         now = now_cairo()
@@ -611,8 +628,7 @@ async def scheduler_loop(app: Application):
             start_key = f"{start_dt.strftime('%Y-%m-%d_%H%M')}_start"
             end_key = f"{end_dt.strftime('%Y-%m-%d_%H%M')}_end"
 
-            # فتح المعسكر تلقائيًا عند حلول وقت البداية
-            if now >= start_dt and now < end_dt and start_key not in triggered_starts:
+            if start_dt <= now < end_dt and start_key not in triggered_starts:
                 sess_id = f"camp_{start_dt.strftime('%Y%m%d_%H%M')}"
                 existing_open = db_get_open_session()
                 if not existing_open or existing_open.get("session_id") != sess_id:
@@ -641,8 +657,11 @@ async def scheduler_loop(app: Application):
                     disable_web_page_preview=True,
                 )
 
-            # إغلاق المعسكر وحساب النقاط وإرسال النتائج تلقائيًا عند انتهاء الـ 3 ساعات
-            if now >= end_dt and end_key not in triggered_ends:
+            if (
+                now >= end_dt
+                and start_key in triggered_starts
+                and end_key not in triggered_ends
+            ):
                 sess_id = f"camp_{start_dt.strftime('%Y%m%d_%H%M')}"
                 with state_lock:
                     triggered_ends.add(end_key)
