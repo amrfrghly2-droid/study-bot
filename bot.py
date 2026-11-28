@@ -1,7 +1,7 @@
 import asyncio
 import logging
 import os
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Lock, Thread
 from zoneinfo import ZoneInfo
@@ -65,13 +65,14 @@ def build_sb_headers() -> dict:
 
 state_lock = Lock()
 active_session_id: str | None = None
+active_session_end: datetime | None = None
 
 
 class SimpleHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(b"OK - 24h Study Camp Bot is running on Cairo time.")
+        self.wfile.write(b"OK - Auto 3h Study Camp Bot is running on Cairo time.")
 
     def log_message(self, format, *args):
         return
@@ -150,11 +151,9 @@ def sb_req(method: str, path: str, *, params=None, json=None):
         return None
 
 
-def db_open_session(session_id: str, hours: int = 3) -> bool:
+def db_open_session_until(session_id: str, start_dt: datetime, end_dt: datetime) -> bool:
     if not sb_enabled():
         return False
-    start_dt = now_cairo()
-    end_dt = start_dt + timedelta(hours=hours)
     res = sb_req(
         "POST",
         "sessions",
@@ -351,77 +350,16 @@ def db_close_and_score(session_id: str, points_earned: int):
     return results
 
 
-SCHEDULE_ITEMS = [
-    (
-        "08:00",
-        "start",
-        "🚨 <b>بدء المعسكر (1) - 3 ساعات مكثفة!</b> 📚🔥\n⏰ <b>الوقت:</b> من 08:00 صباحاً إلى 11:00 صباحاً.\n📌 الجلسة مفتوحة للتسجيل حتى 11:00 صباحاً؛ أي مشاركة تدخل في أي وقت يُحسب وقتها حتى نهاية الجلسة!\n⚠️ الموبايل بعيد تماماً.. انطلقوا نحو حلم الطب! 🎯🩺",
-    ),
-    (
-        "11:00",
-        "break",
-        "☕ <b>بريك (1) - 20 دقيقة!</b> 🌿✨\n⏰ من 11:00 إلى 11:20 صباحاً.\nقومي اشربي مية وريحي عيونك.. ربع ساعة ونرجع أقوى! ⏳💪",
-    ),
-    (
-        "11:20",
-        "start",
-        "🚨 <b>بدء المعسكر (2) - 3 ساعات مكثفة!</b> 📚🔥\n⏰ <b>الوقت:</b> من 11:20 صباحاً إلى 02:20 ظهراً.\n📌 الجلسة مفتوحة للتسجيل حتى 02:20 ظهراً؛ أي مشاركة تدخل في أي وقت يُحسب وقتها حتى نهاية الجلسة!\n⚠️ تركيز تام وممنوع أي مشتتات. استعينوا بالله! 🎯🩺",
-    ),
-    (
-        "14:20",
-        "break",
-        "☕ <b>بريك (2) - 20 دقيقة!</b> 🌿✨\n⏰ من 02:20 إلى 02:40 ظهراً.\nاستراحة قصيرة ومفيدة لتجديد الطاقة. ⏳💪",
-    ),
-    (
-        "14:40",
-        "start",
-        "🚨 <b>بدء المعسكر (3) - فترة العصر (3 ساعات)!</b> 📚🔥\n⏰ <b>الوقت:</b> من 02:40 ظهراً إلى 05:40 مسائاً.\n📌 الجلسة مفتوحة للتسجيل حتى 05:40 مسائاً؛ أي مشاركة تدخل في أي وقت يُحسب وقتها حتى نهاية الجلسة!\n⚠️ وعزيمة العصر تهد الجبال.. شدوا حيلكم! 🎯🩺",
-    ),
-    (
-        "17:40",
-        "break",
-        "☕ <b>بريك (3) - 20 دقيقة!</b> 🌿✨\n⏰ من 05:40 إلى 06:00 مسائاً.\nافصلي شوية وجهزي نفسك للمغرب. ⏳💪",
-    ),
-    (
-        "18:00",
-        "start",
-        "🚨 <b>بدء المعسكر (4) - فترة المغرب (3 ساعات)!</b> 📚🔥\n⏰ <b>الوقت:</b> من 06:00 مسائاً إلى 09:00 مسائاً.\n📌 الجلسة مفتوحة للتسجيل حتى 09:00 مسائاً؛ أي مشاركة تدخل في أي وقت يُحسب وقتها حتى نهاية الجلسة!\n⚠️ الساعات دي بتبارك اليوم كله.. استمروا! 🎯🩺",
-    ),
-    (
-        "21:00",
-        "break",
-        "☕ <b>بريك (4) - 20 دقيقة!</b> 🌿✨\n⏰ من 09:00 إلى 09:20 مسائاً.\nريحوا عيونكم استعداداً لسهرة العشاء. ⏳💪",
-    ),
-    (
-        "21:20",
-        "start",
-        "🚨 <b>بدء المعسكر (5) - فترة العشاء (3 ساعات)!</b> 📚🔥\n⏰ <b>الوقت:</b> من 09:20 مسائاً إلى 12:20 منتصف الليل.\n📌 الجلسة مفتوحة للتسجيل حتى 12:20 منتصف الليل؛ أي مشاركة تدخل في أي وقت يُحسب وقتها حتى نهاية الجلسة!\n⚠️ الهمة العالية تصنع الأوائل.. انطلقوا! 🎯🩺",
-    ),
-    (
-        "00:20",
-        "break",
-        "☕ <b>بريك (5) - 20 دقيقة!</b> 🌿✨\n⏰ من 12:20 إلى 12:40 صباحاً.\nاستراحة خفيفة لدخول الليل والهدوء. ⏳💪",
-    ),
-    (
-        "00:40",
-        "start",
-        "🚨 <b>بدء المعسكر (6) - السهرة الليلية الأولى (3 ساعات)!</b> 🌙📚🔥\n⏰ <b>الوقت:</b> من 12:40 صباحاً إلى 03:40 فجراً.\n📌 الجلسة مفتوحة للتسجيل حتى 03:40 فجراً؛ أي مشاركة تدخل في أي وقت يُحسب وقتها حتى نهاية الجلسة!\n⚠️ سهر الليل وبطولات الصامتة.. هدوء تام وتركيز خارقة! 🎯🩺",
-    ),
-    (
-        "03:40",
-        "break",
-        "☕ <b>بريك (6) - 20 دقيقة!</b> 🌿✨\n⏰ من 03:40 إلى 04:00 فجراً.\nقربنا على الفجر.. اشربي مشروب دافئ وركزي. ⏳💪",
-    ),
-    (
-        "04:00",
-        "start",
-        "🚨 <b>بدء المعسكر (7) - سهرة الفجر العظيمة (3 ساعات)!</b> 🌅📚🔥\n⏰ <b>الوقت:</b> من 04:00 فجراً إلى 07:00 صباحاً.\n📌 الجلسة مفتوحة للتسجيل حتى 07:00 صباحاً؛ أي مشاركة تدخل في أي وقت يُحسب وقتها حتى نهاية الجلسة!\n⚠️ بركة وقت الفجر لا تعوض.. اضربوا بقوة نحو القمة! 🎯🩺",
-    ),
-    (
-        "07:00",
-        "break",
-        "☕ <b>البريك الختامي لليوم - 20 دقيقة!</b> 🌿✨\n⏰ من 07:00 إلى 07:20 صباحاً.\nعاش يا أبطال ويا عظيمات على ملحمة الـ 24 ساعة كاملة! بكرة يبدأ يوم جديد بإنجاز أكبر. تصبحون على ألف خير وثبات! ⏳💪",
-    ),
+# فترات المعسكرات التلقائية (كل معسكر 3 ساعات على مدار 24 ساعة بتوقيت القاهرة)
+# (ساعة_البداية, دقيقة_البداية, ساعة_النهاية, دقيقة_النهاية, عنوان_الفترة)
+BLOCKS_3H = [
+    (8, 0, 11, 0, "المعسكر الصباحي (1)"),
+    (11, 20, 14, 20, "معسكر الظهيرة (2)"),
+    (14, 40, 17, 40, "معسكر العصر (3)"),
+    (18, 0, 21, 0, "معسكر المغرب (4)"),
+    (21, 20, 0, 20, "معسكر العشاء (5)"),
+    (0, 40, 3, 40, "سهرة الليل (6)"),
+    (4, 0, 7, 0, "سهرة الفجر (7)"),
 ]
 
 
@@ -441,16 +379,18 @@ def main_menu_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-def build_start_msg(base_text: str) -> str:
+def build_camp_start_msg(title: str, start_dt: datetime, end_dt: datetime) -> str:
     return (
-        f"{base_text}\n"
+        f"🚨 <b>بدء {title} - 3 ساعات مكثفة!</b> 📚🔥\n"
+        f"⏰ <b>الوقت:</b> من <b>{start_dt.strftime('%I:%M %p')}</b> إلى <b>{end_dt.strftime('%I:%M %p')}</b>.\n"
+        "📌 المعسكر مفتوح الآن؛ أي واحدة تدخل في أي وقت يُحسب وقتها من لحظة دخولها حتى نهاية المعسكر!\n"
         "📌 اضغطي على الزر لتسجيل تاسكك في الخاص.\n\n"
         "🤲 اللهم إني أسألك فهم النبيين وحفظ المرسلين، اللهم لا سهل إلا ما جعلته سهلًا.\n"
         "ﷺ صلوا على النبي ﷺ"
     )
 
 
-def build_break_msg(base_text: str, results: list[dict] | None) -> str:
+def build_camp_end_msg(title: str, results: list[dict] | None) -> str:
     extra = ""
     if results is not None:
         if results:
@@ -463,7 +403,7 @@ def build_break_msg(base_text: str, results: list[dict] | None) -> str:
             extra = "\n\n🏆 <b>نتائج المعسكر:</b>\n• لا توجد مشاركات مسجلة."
 
     return (
-        f"{base_text}{extra}\n\n"
+        f"☕ <b>انتهى {title} - وقت البريك والنتائج!</b> 🌿✨{extra}\n\n"
         "🤲 اللهم إني أستودعك ما قرأت وما حفظت فردّه إليّ عند حاجتي إليه.\n"
         "ﷺ صلوا على النبي ﷺ"
     )
@@ -485,7 +425,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
         elif sb_enabled():
             status_line = (
-                "⚪ <b>حالة المعسكر الآن:</b> لا يوجد معسكر مفتوح حاليًا؛ يُفتح تلقائيًا في مواعيده."
+                "⚪ <b>حالة المعسكر الآن:</b> لا يوجد معسكر مفتوح حاليًا؛ يُفتح تلقائيًا في موعده القادم."
             )
         else:
             status_line = (
@@ -495,8 +435,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         welcome = (
             "أهلاً بكِ في بوت المتابعة الخاص بدكتور عمر جمال 🌿✨\n\n"
             f"{status_line}\n"
-            "• انضمي في أي وقت أثناء فتح الجلسة وسجّلي هدف/مادة المذاكرة في الخاص.\n"
-            "• عند بدء البريك تُعرض مدة مشاركتكِ والنقاط تلقائيًا."
+            "• البوت يفتح ويغلق المعسكرات تلقائيًا كل 3 ساعات دون أي تدخل.\n"
+            "• انضمي في أي وقت أثناء فتح المعسكر وسجّلي تاسكك في الخاص."
         )
         await update.message.reply_text(
             welcome,
@@ -504,73 +444,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=main_menu_keyboard(),
         )
     else:
-        await update.message.reply_text("البوت يعمل تلقائيًا على توقيت القاهرة.")
-
-
-async def cmd_test_open(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not update.message or not update.effective_user:
-        return
-    if ADMIN_USER_IDS and update.effective_user.id not in ADMIN_USER_IDS:
-        await update.message.reply_text("هذا الأمر مخصص للمشرفين.")
-        return
-
-    global active_session_id
-    now_c = now_cairo()
-    sess_id = f"test_{now_c.strftime('%Y%m%d_%H%M%S')}"
-    opened = db_open_session(sess_id, hours=3)
-    if not opened:
-        await update.message.reply_text(
-            "⚠️ تعذر فتح الجلسة في Supabase؛ راجعي سجل الأخطاء أو صلاحيات الجدول."
-        )
-        return
-
-    end_dt = now_c + timedelta(hours=3)
-    with state_lock:
-        active_session_id = sess_id
-
-    keyboard = InlineKeyboardMarkup(
-        [[InlineKeyboardButton("مشاركة وتسجيل التاسك ✅", callback_data="join_session")]]
-    )
-    await context.bot.send_message(
-        chat_id=CHAT_ID,
-        text=build_start_msg(
-            "🚨 <b>بدء معسكر تجريبي (3 ساعات مكثفة)!</b> 📚🔥\n"
-            f"⏰ <b>الوقت:</b> يبدأ الآن وينتهي الساعة <b>{end_dt.strftime('%I:%M %p')}</b>.\n"
-            "📌 أي طالبة تدخل في أي وقت أثناء الجلسة يُحسب وقتها من لحظة دخولها حتى نهاية الجلسة!\n"
-            "⚠️ ركزي على هدفك وابدئي فورًا! 🎯🩺"
-        ),
-        parse_mode="HTML",
-        reply_markup=keyboard,
-        disable_web_page_preview=True,
-    )
-    await update.message.reply_text(f"✅ تم فتح الجلسة التجريبية: {sess_id}")
-
-
-async def cmd_test_close(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not update.message or not update.effective_user:
-        return
-    if ADMIN_USER_IDS and update.effective_user.id not in ADMIN_USER_IDS:
-        await update.message.reply_text("هذا الأمر مخصص للمشرفين.")
-        return
-
-    global active_session_id
-    open_sess = db_get_open_session()
-    with state_lock:
-        sess_to_close = active_session_id or (open_sess["session_id"] if open_sess else None)
-        active_session_id = None
-
-    if not sess_to_close:
-        await update.message.reply_text("لا توجد جلسة مفتوحة لإغلاقها.")
-        return
-
-    results = db_close_and_score(sess_to_close, SESSION_POINTS)
-    await context.bot.send_message(
-        chat_id=CHAT_ID,
-        text=build_break_msg("☕ <b>انتهت الجلسة - وقت البريك!</b> 🌿✨", results),
-        parse_mode="HTML",
-        disable_web_page_preview=True,
-    )
-    await update.message.reply_text(f"✅ تم إغلاق الجلسة {sess_to_close} واحتساب النقاط.")
+        await update.message.reply_text("البوت يعمل تلقائيًا على مدار اليوم بتوقيت القاهرة.")
 
 
 async def on_join_btn(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -587,11 +461,11 @@ async def on_join_btn(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if ends_dt:
         rem_mins = max(1, int((ends_dt - now_cairo()).total_seconds() // 60))
         time_note = (
-            f"📌 الجلسة الحالية شغالة وهتنتهي الساعة <b>{ends_dt.strftime('%I:%M %p')}</b> "
+            f"📌 المعسكر الحالي شغال وهينتهي الساعة <b>{ends_dt.strftime('%I:%M %p')}</b> "
             f"(الوقت المتبقي: <b>{format_duration_ar(rem_mins)}</b>).\n"
         )
     else:
-        time_note = "📌 الجلسة الحالية شغالة وسيُحسب وقت مشاركتكِ حتى نهايتها.\n"
+        time_note = "📌 المعسكر الحالي شغال وسيُحسب وقت مشاركتكِ حتى نهايته.\n"
 
     user = query.from_user
     try:
@@ -600,7 +474,7 @@ async def on_join_btn(update: Update, context: ContextTypes.DEFAULT_TYPE):
             text=f"{time_note}اكتبي التاسك أو المادة التي ستذاكرينها الآن:",
             parse_mode="HTML",
         )
-        await query.answer("تم إرسال تفاصيل الجلسة لكِ في الخاص لتسجيل التاسك.")
+        await query.answer("تم إرسال تفاصيل المعسكر لكِ في الخاص لتسجيل التاسك.")
     except Exception:
         await query.answer(
             "افتحي محادثة البوت في الخاص أولًا واضغطي Start.", show_alert=True
@@ -620,13 +494,10 @@ async def on_my_task_btn(update: Update, context: ContextTypes.DEFAULT_TYPE):
     part = db_get_user_participant(open_sess["session_id"], query.from_user.id)
     if part and part.get("task_text"):
         ends_dt = parse_dt_cairo(open_sess.get("ends_at"))
-        joined_dt = parse_dt_cairo(part.get("joined_at"))
         extra_info = ""
         if ends_dt:
             rem_mins = max(0, int((ends_dt - now_cairo()).total_seconds() // 60))
-            extra_info = f" | تنتهي {ends_dt.strftime('%I:%M %p')} (متبقي {format_duration_ar(rem_mins)})"
-        elif joined_dt:
-            extra_info = f" | بدأت {joined_dt.strftime('%I:%M %p')}"
+            extra_info = f" | ينتهي {ends_dt.strftime('%I:%M %p')} (متبقي {format_duration_ar(rem_mins)})"
         await query.answer(f"تاسكك: {part['task_text']}{extra_info}", show_alert=True)
     else:
         await query.answer("لم تسجلي تاسكًا في المعسكر الحالي بعد.", show_alert=True)
@@ -675,9 +546,9 @@ async def on_private_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(
             f"✅ تم تسجيل تاسكك بنجاح في المعسكر:\n• {text}\n\n"
             f"🕒 بداية مشاركتكِ: <b>{start_hm}</b>\n"
-            f"🏁 نهاية الجلسة الحالية: <b>{end_hm}</b>\n"
-            f"⏱️ مدة مشاركتكِ في هذه الجلسة: <b>{dur_label}</b>\n"
-            f"سيتم إضافة +{SESSION_POINTS} نقاط عند احتساب الجلسة.",
+            f"🏁 نهاية المعسكر الحالي: <b>{end_hm}</b>\n"
+            f"⏱️ مدة مشاركتكِ في هذا المعسكر: <b>{dur_label}</b>\n"
+            f"سيتم إضافة +{SESSION_POINTS} نقاط عند انتهاء المعسكر.",
             parse_mode="HTML",
             reply_markup=main_menu_keyboard(),
         )
@@ -687,72 +558,105 @@ async def on_private_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
 
+def resolve_block_window(now: datetime, sh: int, sm: int, eh: int, em: int):
+    """ترجع (start_dt, end_dt) لأي فترة 3 ساعات حتى لو عبرت منتصف الليل."""
+    start_dt = now.replace(hour=sh, minute=sm, second=0, microsecond=0)
+    end_dt = now.replace(hour=eh, minute=em, second=0, microsecond=0)
+
+    if (eh, em) <= (sh, sm):
+        # الفترة تعبر منتصف الليل (مثل 21:20 إلى 00:20 أو 00:40 إلى 03:40)
+        if now.hour < sh or (now.hour == sh and now.minute < sm):
+            start_dt = start_dt - timedelta(days=1)
+        else:
+            end_dt = end_dt + timedelta(days=1)
+    return start_dt, end_dt
+
+
+async def sync_current_block_on_startup(app: Application):
+    """إذا بدأ البوت أثناء فترة معسكر جارية، يضمن وجود جلسة مفتوحة تلقائيًا بدون تدخل يدوي."""
+    global active_session_id, active_session_end
+    now = now_cairo()
+    for sh, sm, eh, em, title in BLOCKS_3H:
+        start_dt, end_dt = resolve_block_window(now, sh, sm, eh, em)
+        if start_dt <= now < end_dt:
+            sess_id = f"camp_{start_dt.strftime('%Y%m%d_%H%M')}"
+            existing_open = db_get_open_session()
+            if not existing_open or existing_open.get("session_id") != sess_id:
+                db_open_session_until(sess_id, start_dt, end_dt)
+            with state_lock:
+                active_session_id = sess_id
+                active_session_end = end_dt
+            logger.info("Auto-synced active camp on startup: %s until %s", sess_id, end_dt)
+            return
+
+
 async def scheduler_loop(app: Application):
-    global active_session_id
-    sent_slots: set[str] = set()
-    now_c = now_cairo()
-    logger.info("Bot running on Cairo time: %s", now_c.strftime("%Y-%m-%d %H:%M:%S"))
+    global active_session_id, active_session_end
+    triggered_starts: set[str] = set()
+    triggered_ends: set[str] = set()
+
+    await sync_current_block_on_startup(app)
+    logger.info("Automatic 3h camp scheduler running on Cairo time: %s", now_cairo().strftime("%Y-%m-%d %H:%M:%S"))
 
     while True:
         now = now_cairo()
-        current_hm = now.strftime("%H:%M")
         date_key = now.strftime("%Y-%m-%d")
 
         with state_lock:
-            sent_slots = {k for k in sent_slots if k.startswith(date_key)}
+            triggered_starts = {k for k in triggered_starts if k.startswith(date_key)}
+            triggered_ends = {k for k in triggered_ends if k.startswith(date_key)}
 
-        for target_hm, kind, msg_text in SCHEDULE_ITEMS:
-            slot_key = f"{date_key}_{target_hm}"
-            if current_hm == target_hm:
+        for sh, sm, eh, em, title in BLOCKS_3H:
+            start_dt, end_dt = resolve_block_window(now, sh, sm, eh, em)
+            start_key = f"{start_dt.strftime('%Y-%m-%d_%H%M')}_start"
+            end_key = f"{end_dt.strftime('%Y-%m-%d_%H%M')}_end"
+
+            # فتح المعسكر تلقائيًا عند حلول وقت البداية
+            if now >= start_dt and now < end_dt and start_key not in triggered_starts:
+                sess_id = f"camp_{start_dt.strftime('%Y%m%d_%H%M')}"
+                existing_open = db_get_open_session()
+                if not existing_open or existing_open.get("session_id") != sess_id:
+                    db_open_session_until(sess_id, start_dt, end_dt)
+
                 with state_lock:
-                    if slot_key in sent_slots:
-                        continue
-                    sent_slots.add(slot_key)
+                    triggered_starts.add(start_key)
+                    active_session_id = sess_id
+                    active_session_end = end_dt
 
-                if kind == "start":
-                    sess_id = f"camp_{date_key}_{target_hm.replace(':', '')}"
-                    db_open_session(sess_id, hours=3)
-
-                    with state_lock:
-                        active_session_id = sess_id
-
-                    keyboard = InlineKeyboardMarkup(
+                keyboard = InlineKeyboardMarkup(
+                    [
                         [
-                            [
-                                InlineKeyboardButton(
-                                    "مشاركة وتسجيل التاسك ✅",
-                                    callback_data="join_session",
-                                )
-                            ]
+                            InlineKeyboardButton(
+                                "مشاركة وتسجيل التاسك ✅",
+                                callback_data="join_session",
+                            )
                         ]
-                    )
-                    await app.bot.send_message(
-                        chat_id=CHAT_ID,
-                        text=build_start_msg(msg_text),
-                        parse_mode="HTML",
-                        reply_markup=keyboard,
-                        disable_web_page_preview=True,
-                    )
-                else:
-                    with state_lock:
-                        sess_to_close = active_session_id
+                    ]
+                )
+                await app.bot.send_message(
+                    chat_id=CHAT_ID,
+                    text=build_camp_start_msg(title, start_dt, end_dt),
+                    parse_mode="HTML",
+                    reply_markup=keyboard,
+                    disable_web_page_preview=True,
+                )
+
+            # إغلاق المعسكر وحساب النقاط وإرسال النتائج تلقائيًا عند انتهاء الـ 3 ساعات
+            if now >= end_dt and end_key not in triggered_ends:
+                sess_id = f"camp_{start_dt.strftime('%Y%m%d_%H%M')}"
+                with state_lock:
+                    triggered_ends.add(end_key)
+                    if active_session_id == sess_id:
                         active_session_id = None
+                        active_session_end = None
 
-                    if not sess_to_close:
-                        open_sess = db_get_open_session()
-                        if open_sess:
-                            sess_to_close = open_sess["session_id"]
-
-                    results = None
-                    if sess_to_close:
-                        results = db_close_and_score(sess_to_close, SESSION_POINTS)
-
-                    await app.bot.send_message(
-                        chat_id=CHAT_ID,
-                        text=build_break_msg(msg_text, results),
-                        parse_mode="HTML",
-                        disable_web_page_preview=True,
-                    )
+                results = db_close_and_score(sess_id, SESSION_POINTS)
+                await app.bot.send_message(
+                    chat_id=CHAT_ID,
+                    text=build_camp_end_msg(title, results),
+                    parse_mode="HTML",
+                    disable_web_page_preview=True,
+                )
 
         await asyncio.sleep(2)
 
@@ -764,8 +668,6 @@ async def post_init(app: Application):
 def main():
     app = Application.builder().token(TOKEN).post_init(post_init).build()
     app.add_handler(CommandHandler("start", cmd_start))
-    app.add_handler(CommandHandler("test_open", cmd_test_open))
-    app.add_handler(CommandHandler("test_close", cmd_test_close))
     app.add_handler(CallbackQueryHandler(on_join_btn, pattern="^join_session$"))
     app.add_handler(CallbackQueryHandler(on_my_task_btn, pattern="^my_task$"))
     app.add_handler(CallbackQueryHandler(on_my_points_btn, pattern="^my_points$"))
