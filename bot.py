@@ -25,18 +25,25 @@ logger = logging.getLogger(__name__)
 
 CAIRO_TZ = ZoneInfo("Africa/Cairo")
 
-TOKEN = os.getenv("BOT_TOKEN", "8601463498:AAHIBbSsiU_HoSH7ecY1bYUV47kxL3CDyOw").strip()
-CHAT_ID = int(os.getenv("TARGET_CHAT_ID", os.getenv("CHAT_ID", "-1003936235079")).strip())
+DEFAULT_BOT_TOKEN = "8538556421:AAGXrmcdKAJj7fFhnQkrLjv6HIOwqLw8FL8"
+TOKEN = (os.getenv("BOT_TOKEN") or DEFAULT_BOT_TOKEN).strip()
 
-SUPABASE_URL = os.getenv("SUPABASE_URL", "https://sobjcurjjwgmpthzfvhn.supabase.co").strip()
+CHAT_ID = int((os.getenv("TARGET_CHAT_ID") or os.getenv("CHAT_ID") or "-1003936235079").strip())
+
+SUPABASE_URL = (os.getenv("SUPABASE_URL") or "https://sobjcurjjwgmpthzfvhn.supabase.co").strip()
 if SUPABASE_URL.endswith("/rest/v1"):
     SUPABASE_URL = SUPABASE_URL[: -len("/rest/v1")]
 elif SUPABASE_URL.endswith("/rest/v1/"):
     SUPABASE_URL = SUPABASE_URL[: -len("/rest/v1/")]
 SUPABASE_URL = SUPABASE_URL.rstrip("/")
 
-SUPABASE_KEY = os.getenv("SUPABASE_KEY", "").strip()
-SESSION_POINTS = int(os.getenv("SESSION_POINTS", "10"))
+SUPABASE_KEY = (os.getenv("SUPABASE_KEY") or "").strip()
+SESSION_POINTS = int((os.getenv("SESSION_POINTS") or "10").strip())
+ADMIN_USER_IDS = {
+    int(x.strip())
+    for x in (os.getenv("ADMIN_USER_IDS") or "").split(",")
+    if x.strip().isdigit()
+}
 
 SB_HEADERS = {
     "apikey": SUPABASE_KEY,
@@ -60,7 +67,7 @@ class SimpleHandler(BaseHTTPRequestHandler):
 
 
 def run_web_server():
-    port = int(os.getenv("PORT", "10000"))
+    port = int((os.getenv("PORT") or "10000").strip())
     httpd = HTTPServer(("", port), SimpleHandler)
     httpd.serve_forever()
 
@@ -120,7 +127,40 @@ def db_get_open_session():
     return rows[0] if rows else None
 
 
-def db_register_task(session_id: str, user_id: int, username: str | None, full_name: str | None, task_text: str) -> bool:
+def db_get_user_task(session_id: str, user_id: int) -> str | None:
+    if not sb_enabled():
+        return None
+    rows = sb_req(
+        "GET",
+        "session_participants",
+        params={
+            "session_id": f"eq.{session_id}",
+            "user_id": f"eq.{user_id}",
+            "select": "task_text",
+            "limit": "1",
+        },
+    )
+    return rows[0]["task_text"] if rows else None
+
+
+def db_get_user_points(user_id: int) -> int:
+    if not sb_enabled():
+        return 0
+    rows = sb_req(
+        "GET",
+        "users",
+        params={"user_id": f"eq.{user_id}", "select": "points", "limit": "1"},
+    )
+    return int(rows[0].get("points", 0)) if rows else 0
+
+
+def db_register_task(
+    session_id: str,
+    user_id: int,
+    username: str | None,
+    full_name: str | None,
+    task_text: str,
+) -> bool:
     if not sb_enabled():
         return False
     sess_rows = sb_req(
@@ -131,11 +171,26 @@ def db_register_task(session_id: str, user_id: int, username: str | None, full_n
     if not sess_rows or sess_rows[0].get("status") != "open":
         return False
 
+    existing = (
+        sb_req(
+            "GET",
+            "users",
+            params={"user_id": f"eq.{user_id}", "select": "user_id,points", "limit": "1"},
+        )
+        or []
+    )
+    current_points = int(existing[0].get("points", 0)) if existing else 0
+
     sb_req(
         "POST",
         "users",
         params={"on_conflict": "user_id"},
-        json={"user_id": user_id, "username": username, "full_name": full_name},
+        json={
+            "user_id": user_id,
+            "username": username,
+            "full_name": full_name,
+            "points": current_points,
+        },
     )
     sb_req(
         "POST",
@@ -160,20 +215,26 @@ def db_close_and_score(session_id: str, points_earned: int):
         params={"session_id": f"eq.{session_id}"},
         json={"status": "closed"},
     )
-    participants = sb_req(
-        "GET",
-        "session_participants",
-        params={"session_id": f"eq.{session_id}", "select": "user_id,task_text"},
-    ) or []
+    participants = (
+        sb_req(
+            "GET",
+            "session_participants",
+            params={"session_id": f"eq.{session_id}", "select": "user_id,task_text"},
+        )
+        or []
+    )
 
     results = []
     for p in participants:
         uid = p["user_id"]
-        u_rows = sb_req(
-            "GET",
-            "users",
-            params={"user_id": f"eq.{uid}", "select": "user_id,username,full_name,points"},
-        ) or []
+        u_rows = (
+            sb_req(
+                "GET",
+                "users",
+                params={"user_id": f"eq.{uid}", "select": "user_id,username,full_name,points"},
+            )
+            or []
+        )
         if not u_rows:
             continue
         u = u_rows[0]
@@ -214,6 +275,16 @@ SCHEDULE_ITEMS = [
 ]
 
 
+def main_menu_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📝 انضمام وتسجيل تاسك المعسكر", callback_data="join_session")],
+        [
+            InlineKeyboardButton("📌 تاسكي الحالي", callback_data="my_task"),
+            InlineKeyboardButton("🏆 نقاطي الحالية", callback_data="my_points"),
+        ],
+    ])
+
+
 def build_start_msg(base_text: str) -> str:
     return (
         f"{base_text}\n"
@@ -247,34 +318,131 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if update.effective_chat.type == "private":
         open_sess = db_get_open_session()
-        if not open_sess:
-            await update.message.reply_text("لا يوجد معسكر مفتوح الآن؛ سيتم فتحه تلقائيًا في موعده.")
-            return
-        await update.message.reply_text("أهلاً بكِ 🌿\nاكتبي التاسك الذي ستذاكرينه في هذا المعسكر الآن:")
+        status_line = (
+            f"🟢 <b>حالة المعسكر الآن:</b> مفتوح (<code>{open_sess['session_id']}</code>)"
+            if open_sess
+            else "⚪ <b>حالة المعسكر الآن:</b> لا يوجد معسكر مفتوح حاليًا؛ يُفتح تلقائيًا في مواعيده."
+        )
+        welcome = (
+            "أهلاً بكِ في بوت المتابعة الخاص بدكتور عمر جمال 🌿✨\n\n"
+            f"{status_line}\n"
+            "• انضمي للجلسة وسجّلي هدف/مادة المذاكرة في الخاص.\n"
+            "• عند بدء البريك تُحتسب النقاط تلقائيًا وتُعرض النتائج."
+        )
+        await update.message.reply_text(
+            welcome,
+            parse_mode="HTML",
+            reply_markup=main_menu_keyboard(),
+        )
     else:
         await update.message.reply_text("البوت يعمل تلقائيًا على توقيت القاهرة.")
 
 
+async def cmd_test_open(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.message or not update.effective_user:
+        return
+    if ADMIN_USER_IDS and update.effective_user.id not in ADMIN_USER_IDS:
+        await update.message.reply_text("هذا الأمر مخصص للمشرفين.")
+        return
+
+    global active_session_id
+    now_c = now_cairo()
+    sess_id = f"test_{now_c.strftime('%Y%m%d_%H%M%S')}"
+    try:
+        db_open_session(sess_id, hours=3)
+    except Exception as e:
+        await update.message.reply_text(f"خطأ في فتح الجلسة بـ Supabase: {e}")
+        return
+
+    with state_lock:
+        active_session_id = sess_id
+
+    keyboard = InlineKeyboardMarkup(
+        [[InlineKeyboardButton("مشاركة وتسجيل التاسك ✅", callback_data="join_session")]]
+    )
+    await context.bot.send_message(
+        chat_id=CHAT_ID,
+        text=build_start_msg(
+            "🚨 <b>بدء معسكر تجريبي (3 ساعات مكثفة)!</b> 📚🔥\n"
+            "⏰ <b>الوقت:</b> جلسة متابعة مفتوحة للتسجيل.\n"
+            "⚠️ ركزي على هدفك وابدئي فورًا! 🎯🩺"
+        ),
+        parse_mode="HTML",
+        reply_markup=keyboard,
+        disable_web_page_preview=True,
+    )
+    await update.message.reply_text(f"✅ تم فتح الجلسة التجريبية: {sess_id}")
+
+
+async def cmd_test_close(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.message or not update.effective_user:
+        return
+    if ADMIN_USER_IDS and update.effective_user.id not in ADMIN_USER_IDS:
+        await update.message.reply_text("هذا الأمر مخصص للمشرفين.")
+        return
+
+    global active_session_id
+    open_sess = db_get_open_session()
+    with state_lock:
+        sess_to_close = active_session_id or (open_sess["session_id"] if open_sess else None)
+        active_session_id = None
+
+    if not sess_to_close:
+        await update.message.reply_text("لا توجد جلسة مفتوحة لإغلاقها.")
+        return
+
+    results = db_close_and_score(sess_to_close, SESSION_POINTS)
+    await context.bot.send_message(
+        chat_id=CHAT_ID,
+        text=build_break_msg("☕ <b>انتهت الجلسة - وقت البريك!</b> 🌿✨", results),
+        parse_mode="HTML",
+        disable_web_page_preview=True,
+    )
+    await update.message.reply_text(f"✅ تم إغلاق الجلسة {sess_to_close} واحتساب النقاط.")
+
+
 async def on_join_btn(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
+    if not query or not query.from_user:
+        return
     open_sess = db_get_open_session()
     if not open_sess:
-        await query.answer("المعسكر الحالي مغلق الآن.", show_alert=True)
+        await query.answer("لا يوجد معسكر مفتوح الآن.", show_alert=True)
         return
 
     user = query.from_user
     try:
         await context.bot.send_message(
             chat_id=user.id,
-            text="📌 اكتبي التاسك الذي ستنجزينه في هذا المعسكر الآن:",
+            text="📌 اكتبي التاسك أو المادة التي ستذاكرينها في هذا المعسكر الآن:",
         )
-        await query.answer("تم إرسال رسالة لكِ في الخاص.")
+        await query.answer("تم إرسال رسالة لكِ في الخاص لتسجيل التاسك.")
     except Exception:
-        await query.message.reply_text(
-            f"تفضلي سجلي تاسكك في الخاص: https://t.me/{context.bot.username}?start=join",
-            quote=True,
-        )
+        await query.answer("افتحي محادثة البوت في الخاص أولًا واضغطي Start.", show_alert=True)
+
+
+async def on_my_task_btn(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not query or not query.from_user:
+        return
+    open_sess = db_get_open_session()
+    if not open_sess:
+        await query.answer("لا يوجد معسكر مفتوح حاليًا.", show_alert=True)
+        return
+
+    task_text = db_get_user_task(open_sess["session_id"], query.from_user.id)
+    if task_text:
+        await query.answer(f"تاسكك: {task_text}", show_alert=True)
+    else:
+        await query.answer("لم تسجلي تاسكًا في المعسكر الحالي بعد.", show_alert=True)
+
+
+async def on_my_points_btn(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not query or not query.from_user:
+        return
+    pts = db_get_user_points(query.from_user.id)
+    await query.answer(f"إجمالي نقاطك الحالية: {pts} نقطة", show_alert=True)
 
 
 async def on_private_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -286,7 +454,10 @@ async def on_private_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     open_sess = db_get_open_session()
     if not open_sess:
-        await update.message.reply_text("لا يوجد معسكر مفتوح الآن لتسجيل تاسك.")
+        await update.message.reply_text(
+            "لا يوجد معسكر مفتوح الآن لتسجيل تاسك.",
+            reply_markup=main_menu_keyboard(),
+        )
         return
 
     user = update.effective_user
@@ -298,7 +469,11 @@ async def on_private_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
         task_text=text,
     )
     if ok:
-        await update.message.reply_text(f"✅ تم تسجيل تاسكك بنجاح:\n• {text}")
+        await update.message.reply_text(
+            f"✅ تم تسجيل تاسكك بنجاح في المعسكر:\n• {text}\n\n"
+            f"سيتم إضافة +{SESSION_POINTS} نقاط عند بدء البريك.",
+            reply_markup=main_menu_keyboard(),
+        )
     else:
         await update.message.reply_text("تعذر التسجيل لأن المعسكر مغلق.")
 
@@ -350,6 +525,11 @@ async def scheduler_loop(app: Application):
                         sess_to_close = active_session_id
                         active_session_id = None
 
+                    if not sess_to_close:
+                        open_sess = db_get_open_session()
+                        if open_sess:
+                            sess_to_close = open_sess["session_id"]
+
                     results = None
                     if sess_to_close:
                         try:
@@ -374,7 +554,11 @@ async def post_init(app: Application):
 def main():
     app = Application.builder().token(TOKEN).post_init(post_init).build()
     app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("test_open", cmd_test_open))
+    app.add_handler(CommandHandler("test_close", cmd_test_close))
     app.add_handler(CallbackQueryHandler(on_join_btn, pattern="^join_session$"))
+    app.add_handler(CallbackQueryHandler(on_my_task_btn, pattern="^my_task$"))
+    app.add_handler(CallbackQueryHandler(on_my_points_btn, pattern="^my_points$"))
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, on_private_task))
     app.run_polling(drop_pending_updates=True)
 
