@@ -90,6 +90,33 @@ def now_cairo() -> datetime:
     return datetime.now(CAIRO_TZ)
 
 
+def parse_dt_cairo(val: str | None) -> datetime | None:
+    if not val:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(val))
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=CAIRO_TZ)
+        return dt.astimezone(CAIRO_TZ)
+    except Exception:
+        return None
+
+
+def format_duration_ar(minutes: int) -> str:
+    minutes = max(0, int(minutes))
+    hours = minutes // 60
+    rem_mins = minutes % 60
+    if hours and rem_mins:
+        return f"{hours} س و {rem_mins} د"
+    if hours == 1:
+        return "ساعة واحدة"
+    if hours == 2:
+        return "ساعتان"
+    if hours > 2:
+        return f"{hours} ساعات"
+    return f"{rem_mins} دقيقة"
+
+
 def sb_enabled() -> bool:
     return bool(SUPABASE_URL and SUPABASE_KEY)
 
@@ -114,7 +141,7 @@ def sb_req(method: str, path: str, *, params=None, json=None):
                 method.upper(),
                 url,
                 resp.status_code,
-                resp.text[:400],
+                resp.text[:500],
             )
             return None
         return resp.json() if resp.text else True
@@ -153,7 +180,18 @@ def db_get_open_session():
     return rows[0] if isinstance(rows, list) and rows else None
 
 
-def db_get_user_task(session_id: str, user_id: int) -> str | None:
+def db_get_session_by_id(session_id: str):
+    if not sb_enabled():
+        return None
+    rows = sb_req(
+        "GET",
+        "sessions",
+        params={"session_id": f"eq.{session_id}", "limit": "1"},
+    )
+    return rows[0] if isinstance(rows, list) and rows else None
+
+
+def db_get_user_participant(session_id: str, user_id: int) -> dict | None:
     if not sb_enabled():
         return None
     rows = sb_req(
@@ -162,11 +200,11 @@ def db_get_user_task(session_id: str, user_id: int) -> str | None:
         params={
             "session_id": f"eq.{session_id}",
             "user_id": f"eq.{user_id}",
-            "select": "task_text",
+            "select": "task_text,joined_at",
             "limit": "1",
         },
     )
-    return rows[0]["task_text"] if isinstance(rows, list) and rows else None
+    return rows[0] if isinstance(rows, list) and rows else None
 
 
 def db_get_user_points(user_id: int) -> int:
@@ -186,16 +224,19 @@ def db_register_task(
     username: str | None,
     full_name: str | None,
     task_text: str,
-) -> bool:
+) -> dict | None:
     if not sb_enabled():
-        return False
+        return None
     sess_rows = sb_req(
         "GET",
         "sessions",
-        params={"session_id": f"eq.{session_id}", "select": "status"},
+        params={"session_id": f"eq.{session_id}", "select": "status,ends_at"},
     )
     if not isinstance(sess_rows, list) or not sess_rows or sess_rows[0].get("status") != "open":
-        return False
+        return None
+
+    sess_row = sess_rows[0]
+    ends_dt = parse_dt_cairo(sess_row.get("ends_at")) or (now_cairo() + timedelta(hours=3))
 
     existing = sb_req(
         "GET",
@@ -218,7 +259,10 @@ def db_register_task(
         },
     )
     if user_saved is None:
-        return False
+        return None
+
+    joined_dt = now_cairo()
+    remaining_mins = max(1, int((ends_dt - joined_dt).total_seconds() // 60))
 
     part_saved = sb_req(
         "POST",
@@ -228,15 +272,26 @@ def db_register_task(
             "session_id": session_id,
             "user_id": user_id,
             "task_text": task_text.strip(),
+            "joined_at": joined_dt.isoformat(),
             "completed": True,
         },
     )
-    return part_saved is not None
+    if part_saved is None:
+        return None
+
+    return {
+        "joined_at": joined_dt,
+        "ends_at": ends_dt,
+        "remaining_mins": remaining_mins,
+    }
 
 
 def db_close_and_score(session_id: str, points_earned: int):
     if not sb_enabled():
         return None
+    sess_info = db_get_session_by_id(session_id)
+    ends_dt = parse_dt_cairo(sess_info.get("ends_at")) if sess_info else now_cairo()
+
     closed = sb_req(
         "PATCH",
         "sessions",
@@ -249,7 +304,7 @@ def db_close_and_score(session_id: str, points_earned: int):
     participants = sb_req(
         "GET",
         "session_participants",
-        params={"session_id": f"eq.{session_id}", "select": "user_id,task_text"},
+        params={"session_id": f"eq.{session_id}", "select": "user_id,task_text,joined_at"},
     )
     if not isinstance(participants, list):
         return None
@@ -277,10 +332,16 @@ def db_close_and_score(session_id: str, points_earned: int):
             or (f"@{u['username']}" if u.get("username") else None)
             or str(uid)
         )
+        joined_dt = parse_dt_cairo(p.get("joined_at"))
+        duration_mins = 0
+        if joined_dt and ends_dt:
+            duration_mins = max(1, int((ends_dt - joined_dt).total_seconds() // 60))
+
         results.append(
             {
                 "name": name,
                 "task_text": p["task_text"],
+                "duration_label": format_duration_ar(duration_mins) if duration_mins else "مدة الجلسة",
                 "earned": points_earned,
                 "total_points": new_points,
             }
@@ -294,7 +355,7 @@ SCHEDULE_ITEMS = [
     (
         "08:00",
         "start",
-        "🚨 <b>بدء المعسكر (1) - 3 ساعات مكثفة!</b> 📚🔥\n⏰ <b>الوقت:</b> من 08:00 صباحاً إلى 11:00 صباحاً.\n⚠️ الموبايل بعيد تماماً.. انطلقوا نحو حلم الطب! 🎯🩺",
+        "🚨 <b>بدء المعسكر (1) - 3 ساعات مكثفة!</b> 📚🔥\n⏰ <b>الوقت:</b> من 08:00 صباحاً إلى 11:00 صباحاً.\n📌 الجلسة مفتوحة للتسجيل حتى 11:00 صباحاً؛ أي مشاركة تدخل في أي وقت يُحسب وقتها حتى نهاية الجلسة!\n⚠️ الموبايل بعيد تماماً.. انطلقوا نحو حلم الطب! 🎯🩺",
     ),
     (
         "11:00",
@@ -304,7 +365,7 @@ SCHEDULE_ITEMS = [
     (
         "11:20",
         "start",
-        "🚨 <b>بدء المعسكر (2) - 3 ساعات مكثفة!</b> 📚🔥\n⏰ <b>الوقت:</b> من 11:20 صباحاً إلى 02:20 ظهراً.\n⚠️ تركيز تام وممنوع أي مشتتات. استعينوا بالله! 🎯🩺",
+        "🚨 <b>بدء المعسكر (2) - 3 ساعات مكثفة!</b> 📚🔥\n⏰ <b>الوقت:</b> من 11:20 صباحاً إلى 02:20 ظهراً.\n📌 الجلسة مفتوحة للتسجيل حتى 02:20 ظهراً؛ أي مشاركة تدخل في أي وقت يُحسب وقتها حتى نهاية الجلسة!\n⚠️ تركيز تام وممنوع أي مشتتات. استعينوا بالله! 🎯🩺",
     ),
     (
         "14:20",
@@ -314,7 +375,7 @@ SCHEDULE_ITEMS = [
     (
         "14:40",
         "start",
-        "🚨 <b>بدء المعسكر (3) - فترة العصر (3 ساعات)!</b> 📚🔥\n⏰ <b>الوقت:</b> من 02:40 ظهراً إلى 05:40 مسائاً.\n⚠️ وعزيمة العصر تهد الجبال.. شدوا حيلكم! 🎯🩺",
+        "🚨 <b>بدء المعسكر (3) - فترة العصر (3 ساعات)!</b> 📚🔥\n⏰ <b>الوقت:</b> من 02:40 ظهراً إلى 05:40 مسائاً.\n📌 الجلسة مفتوحة للتسجيل حتى 05:40 مسائاً؛ أي مشاركة تدخل في أي وقت يُحسب وقتها حتى نهاية الجلسة!\n⚠️ وعزيمة العصر تهد الجبال.. شدوا حيلكم! 🎯🩺",
     ),
     (
         "17:40",
@@ -324,7 +385,7 @@ SCHEDULE_ITEMS = [
     (
         "18:00",
         "start",
-        "🚨 <b>بدء المعسكر (4) - فترة المغرب (3 ساعات)!</b> 📚🔥\n⏰ <b>الوقت:</b> من 06:00 مسائاً إلى 09:00 مسائاً.\n⚠️ الساعات دي بتبارك اليوم كله.. استمروا! 🎯🩺",
+        "🚨 <b>بدء المعسكر (4) - فترة المغرب (3 ساعات)!</b> 📚🔥\n⏰ <b>الوقت:</b> من 06:00 مسائاً إلى 09:00 مسائاً.\n📌 الجلسة مفتوحة للتسجيل حتى 09:00 مسائاً؛ أي مشاركة تدخل في أي وقت يُحسب وقتها حتى نهاية الجلسة!\n⚠️ الساعات دي بتبارك اليوم كله.. استمروا! 🎯🩺",
     ),
     (
         "21:00",
@@ -334,7 +395,7 @@ SCHEDULE_ITEMS = [
     (
         "21:20",
         "start",
-        "🚨 <b>بدء المعسكر (5) - فترة العشاء (3 ساعات)!</b> 📚🔥\n⏰ <b>الوقت:</b> من 09:20 مسائاً إلى 12:20 منتصف الليل.\n⚠️ الهمة العالية تصنع الأوائل.. انطلقوا! 🎯🩺",
+        "🚨 <b>بدء المعسكر (5) - فترة العشاء (3 ساعات)!</b> 📚🔥\n⏰ <b>الوقت:</b> من 09:20 مسائاً إلى 12:20 منتصف الليل.\n📌 الجلسة مفتوحة للتسجيل حتى 12:20 منتصف الليل؛ أي مشاركة تدخل في أي وقت يُحسب وقتها حتى نهاية الجلسة!\n⚠️ الهمة العالية تصنع الأوائل.. انطلقوا! 🎯🩺",
     ),
     (
         "00:20",
@@ -344,7 +405,7 @@ SCHEDULE_ITEMS = [
     (
         "00:40",
         "start",
-        "🚨 <b>بدء المعسكر (6) - السهرة الليلية الأولى (3 ساعات)!</b> 🌙📚🔥\n⏰ <b>الوقت:</b> من 12:40 صباحاً إلى 03:40 فجراً.\n⚠️ سهر الليل وبطولات الصامتة.. هدوء تام وتركيز خارقة! 🎯🩺",
+        "🚨 <b>بدء المعسكر (6) - السهرة الليلية الأولى (3 ساعات)!</b> 🌙📚🔥\n⏰ <b>الوقت:</b> من 12:40 صباحاً إلى 03:40 فجراً.\n📌 الجلسة مفتوحة للتسجيل حتى 03:40 فجراً؛ أي مشاركة تدخل في أي وقت يُحسب وقتها حتى نهاية الجلسة!\n⚠️ سهر الليل وبطولات الصامتة.. هدوء تام وتركيز خارقة! 🎯🩺",
     ),
     (
         "03:40",
@@ -354,7 +415,7 @@ SCHEDULE_ITEMS = [
     (
         "04:00",
         "start",
-        "🚨 <b>بدء المعسكر (7) - سهرة الفجر العظيمة (3 ساعات)!</b> 🌅📚🔥\n⏰ <b>الوقت:</b> من 04:00 فجراً إلى 07:00 صباحاً.\n⚠️ بركة وقت الفجر لا تعوض.. اضربوا بقوة نحو القمة! 🎯🩺",
+        "🚨 <b>بدء المعسكر (7) - سهرة الفجر العظيمة (3 ساعات)!</b> 🌅📚🔥\n⏰ <b>الوقت:</b> من 04:00 فجراً إلى 07:00 صباحاً.\n📌 الجلسة مفتوحة للتسجيل حتى 07:00 صباحاً؛ أي مشاركة تدخل في أي وقت يُحسب وقتها حتى نهاية الجلسة!\n⚠️ بركة وقت الفجر لا تعوض.. اضربوا بقوة نحو القمة! 🎯🩺",
     ),
     (
         "07:00",
@@ -373,7 +434,7 @@ def main_menu_keyboard() -> InlineKeyboardMarkup:
                 )
             ],
             [
-                InlineKeyboardButton("📌 تاسكي الحالي", callback_data="my_task"),
+                InlineKeyboardButton("📌 تاسكي ووقتي الحالي", callback_data="my_task"),
                 InlineKeyboardButton("🏆 نقاطي الحالية", callback_data="my_points"),
             ],
         ]
@@ -394,7 +455,7 @@ def build_break_msg(base_text: str, results: list[dict] | None) -> str:
     if results is not None:
         if results:
             lines = [
-                f"• {r['name']} — {r['task_text']} (+{r['earned']} | الإجمالي: {r['total_points']})"
+                f"• {r['name']} — {r['task_text']} | ⏱️ {r['duration_label']} (+{r['earned']} | الإجمالي: {r['total_points']})"
                 for r in results
             ]
             extra = "\n\n🏆 <b>نتائج المعسكر:</b>\n" + "\n".join(lines)
@@ -414,8 +475,13 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_chat.type == "private":
         open_sess = db_get_open_session()
         if open_sess:
+            ends_dt = parse_dt_cairo(open_sess.get("ends_at"))
+            end_info = ""
+            if ends_dt:
+                rem = max(1, int((ends_dt - now_cairo()).total_seconds() // 60))
+                end_info = f"\n⏳ ينتهي المعسكر الساعة <b>{ends_dt.strftime('%I:%M %p')}</b> (متبقي {format_duration_ar(rem)})."
             status_line = (
-                f"🟢 <b>حالة المعسكر الآن:</b> مفتوح (<code>{open_sess['session_id']}</code>)"
+                f"🟢 <b>حالة المعسكر الآن:</b> مفتوح (<code>{open_sess['session_id']}</code>){end_info}"
             )
         elif sb_enabled():
             status_line = (
@@ -429,8 +495,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         welcome = (
             "أهلاً بكِ في بوت المتابعة الخاص بدكتور عمر جمال 🌿✨\n\n"
             f"{status_line}\n"
-            "• انضمي للجلسة وسجّلي هدف/مادة المذاكرة في الخاص.\n"
-            "• عند بدء البريك تُحتسب النقاط تلقائيًا وتُعرض النتائج."
+            "• انضمي في أي وقت أثناء فتح الجلسة وسجّلي هدف/مادة المذاكرة في الخاص.\n"
+            "• عند بدء البريك تُعرض مدة مشاركتكِ والنقاط تلقائيًا."
         )
         await update.message.reply_text(
             welcome,
@@ -454,10 +520,11 @@ async def cmd_test_open(update: Update, context: ContextTypes.DEFAULT_TYPE):
     opened = db_open_session(sess_id, hours=3)
     if not opened:
         await update.message.reply_text(
-            "⚠️ تعذر فتح الجلسة في Supabase؛ راجعي سجل الأخطاء أو متغيرات البيئة."
+            "⚠️ تعذر فتح الجلسة في Supabase؛ راجعي سجل الأخطاء أو صلاحيات الجدول."
         )
         return
 
+    end_dt = now_c + timedelta(hours=3)
     with state_lock:
         active_session_id = sess_id
 
@@ -468,7 +535,8 @@ async def cmd_test_open(update: Update, context: ContextTypes.DEFAULT_TYPE):
         chat_id=CHAT_ID,
         text=build_start_msg(
             "🚨 <b>بدء معسكر تجريبي (3 ساعات مكثفة)!</b> 📚🔥\n"
-            "⏰ <b>الوقت:</b> جلسة متابعة مفتوحة للتسجيل.\n"
+            f"⏰ <b>الوقت:</b> يبدأ الآن وينتهي الساعة <b>{end_dt.strftime('%I:%M %p')}</b>.\n"
+            "📌 أي طالبة تدخل في أي وقت أثناء الجلسة يُحسب وقتها من لحظة دخولها حتى نهاية الجلسة!\n"
             "⚠️ ركزي على هدفك وابدئي فورًا! 🎯🩺"
         ),
         parse_mode="HTML",
@@ -515,13 +583,24 @@ async def on_join_btn(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("لا يوجد معسكر مفتوح الآن.", show_alert=True)
         return
 
+    ends_dt = parse_dt_cairo(open_sess.get("ends_at"))
+    if ends_dt:
+        rem_mins = max(1, int((ends_dt - now_cairo()).total_seconds() // 60))
+        time_note = (
+            f"📌 الجلسة الحالية شغالة وهتنتهي الساعة <b>{ends_dt.strftime('%I:%M %p')}</b> "
+            f"(الوقت المتبقي: <b>{format_duration_ar(rem_mins)}</b>).\n"
+        )
+    else:
+        time_note = "📌 الجلسة الحالية شغالة وسيُحسب وقت مشاركتكِ حتى نهايتها.\n"
+
     user = query.from_user
     try:
         await context.bot.send_message(
             chat_id=user.id,
-            text="📌 اكتبي التاسك أو المادة التي ستذاكرينها في هذا المعسكر الآن:",
+            text=f"{time_note}اكتبي التاسك أو المادة التي ستذاكرينها الآن:",
+            parse_mode="HTML",
         )
-        await query.answer("تم إرسال رسالة لكِ في الخاص لتسجيل التاسك.")
+        await query.answer("تم إرسال تفاصيل الجلسة لكِ في الخاص لتسجيل التاسك.")
     except Exception:
         await query.answer(
             "افتحي محادثة البوت في الخاص أولًا واضغطي Start.", show_alert=True
@@ -538,9 +617,17 @@ async def on_my_task_btn(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("لا يوجد معسكر مفتوح حاليًا.", show_alert=True)
         return
 
-    task_text = db_get_user_task(open_sess["session_id"], query.from_user.id)
-    if task_text:
-        await query.answer(f"تاسكك: {task_text}", show_alert=True)
+    part = db_get_user_participant(open_sess["session_id"], query.from_user.id)
+    if part and part.get("task_text"):
+        ends_dt = parse_dt_cairo(open_sess.get("ends_at"))
+        joined_dt = parse_dt_cairo(part.get("joined_at"))
+        extra_info = ""
+        if ends_dt:
+            rem_mins = max(0, int((ends_dt - now_cairo()).total_seconds() // 60))
+            extra_info = f" | تنتهي {ends_dt.strftime('%I:%M %p')} (متبقي {format_duration_ar(rem_mins)})"
+        elif joined_dt:
+            extra_info = f" | بدأت {joined_dt.strftime('%I:%M %p')}"
+        await query.answer(f"تاسكك: {part['task_text']}{extra_info}", show_alert=True)
     else:
         await query.answer("لم تسجلي تاسكًا في المعسكر الحالي بعد.", show_alert=True)
 
@@ -574,17 +661,24 @@ async def on_private_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     user = update.effective_user
-    ok = db_register_task(
+    info = db_register_task(
         session_id=open_sess["session_id"],
         user_id=user.id,
         username=user.username,
         full_name=user.full_name,
         task_text=text,
     )
-    if ok:
+    if info:
+        start_hm = info["joined_at"].strftime("%I:%M %p")
+        end_hm = info["ends_at"].strftime("%I:%M %p")
+        dur_label = format_duration_ar(info["remaining_mins"])
         await update.message.reply_text(
             f"✅ تم تسجيل تاسكك بنجاح في المعسكر:\n• {text}\n\n"
-            f"سيتم إضافة +{SESSION_POINTS} نقاط عند بدء البريك.",
+            f"🕒 بداية مشاركتكِ: <b>{start_hm}</b>\n"
+            f"🏁 نهاية الجلسة الحالية: <b>{end_hm}</b>\n"
+            f"⏱️ مدة مشاركتكِ في هذه الجلسة: <b>{dur_label}</b>\n"
+            f"سيتم إضافة +{SESSION_POINTS} نقاط عند احتساب الجلسة.",
+            parse_mode="HTML",
             reply_markup=main_menu_keyboard(),
         )
     else:
