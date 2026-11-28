@@ -66,7 +66,6 @@ def build_sb_headers() -> dict:
 state_lock = Lock()
 active_session_id: str | None = None
 active_session_end: datetime | None = None
-scheduler_task: asyncio.Task | None = None
 
 
 class SimpleHandler(BaseHTTPRequestHandler):
@@ -679,15 +678,9 @@ async def scheduler_loop(app: Application):
         await asyncio.sleep(2)
 
 
-async def post_init(app: Application):
-    global scheduler_task
-    loop = asyncio.get_running_loop()
-    scheduler_task = loop.create_task(scheduler_loop(app))
-
-
-def main():
+async def run_bot_async():
     logger.info("Building Telegram Application...")
-    app = Application.builder().token(TOKEN).post_init(post_init).build()
+    app = Application.builder().token(TOKEN).build()
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CallbackQueryHandler(on_join_btn, pattern="^join_session$"))
     app.add_handler(CallbackQueryHandler(on_my_task_btn, pattern="^my_task$"))
@@ -697,11 +690,28 @@ def main():
             filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, on_private_task
         )
     )
-    logger.info("Starting polling loop...")
-    app.run_polling(
+
+    await app.initialize()
+    await app.start()
+    logger.info("Starting updater polling...")
+    await app.updater.start_polling(
         allowed_updates=Update.ALL_TYPES,
         drop_pending_updates=False,
     )
+    logger.info("Polling is active. Starting scheduler loop...")
+
+    try:
+        await scheduler_loop(app)
+    finally:
+        logger.info("Stopping bot...")
+        if app.updater.running:
+            await app.updater.stop()
+        await app.stop()
+        await app.shutdown()
+
+
+def main():
+    asyncio.run(run_bot_async())
 
 
 if __name__ == "__main__":
