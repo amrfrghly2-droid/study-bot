@@ -66,6 +66,7 @@ def build_sb_headers() -> dict:
 state_lock = Lock()
 active_session_id: str | None = None
 active_session_end: datetime | None = None
+scheduler_task: asyncio.Task | None = None
 
 
 class SimpleHandler(BaseHTTPRequestHandler):
@@ -681,7 +682,9 @@ async def scheduler_loop(app: Application):
 
 
 async def post_init(app: Application):
-    app.create_task(scheduler_loop(app))
+    global scheduler_task
+    loop = asyncio.get_running_loop()
+    scheduler_task = loop.create_task(scheduler_loop(app))
 
 
 def main():
