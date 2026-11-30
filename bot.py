@@ -3,6 +3,7 @@ import logging
 import os
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 from threading import Thread
 from zoneinfo import ZoneInfo
 
@@ -22,6 +23,7 @@ logging.basicConfig(
     level=logging.INFO,
 )
 logger = logging.getLogger(__name__)
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 CAIRO_TZ = ZoneInfo("Africa/Cairo")
 
@@ -51,6 +53,32 @@ ADMIN_USER_IDS = {
     for x in (os.getenv("ADMIN_USER_IDS") or "").split(",")
     if x.strip().isdigit()
 }
+
+# مواعيد الرسائل اليومية والخاصة (بتوقيت القاهرة)
+MORNING_ADHKAR_HOUR = int((os.getenv("MORNING_ADHKAR_HOUR") or "8").strip())
+MORNING_ADHKAR_MINUTE = int((os.getenv("MORNING_ADHKAR_MINUTE") or "0").strip())
+
+EVENING_ADHKAR_HOUR = int((os.getenv("EVENING_ADHKAR_HOUR") or "17").strip())
+EVENING_ADHKAR_MINUTE = int((os.getenv("EVENING_ADHKAR_MINUTE") or "15").strip())
+
+QURAN_WARD_HOUR = int((os.getenv("QURAN_WARD_HOUR") or "13").strip())
+QURAN_WARD_MINUTE = int((os.getenv("QURAN_WARD_MINUTE") or "30").strip())
+
+DAILY_MOTIVATION_HOUR = int((os.getenv("DAILY_MOTIVATION_HOUR") or "18").strip())
+DAILY_MOTIVATION_MINUTE = int((os.getenv("DAILY_MOTIVATION_MINUTE") or "30").strip())
+
+SALAWAT_INTERVAL_MINUTES = int(
+    (os.getenv("SALAWAT_INTERVAL_MINUTES") or "150").strip()
+)
+DM_BROADCAST_DELAY_SEC = float((os.getenv("DM_BROADCAST_DELAY_SEC") or "0.6").strip())
+
+# مسار أو رابط صور أذكار الصباح والمساء
+MORNING_ADHKAR_PHOTO = (
+    os.getenv("MORNING_ADHKAR_PHOTO") or "assets/morning_adhkar.jpg"
+).strip()
+EVENING_ADHKAR_PHOTO = (
+    os.getenv("EVENING_ADHKAR_PHOTO") or "assets/evening_adhkar.jpg"
+).strip()
 
 
 def build_sb_headers() -> dict:
@@ -165,6 +193,58 @@ async def is_allowed_member(user_id: int, context: ContextTypes.DEFAULT_TYPE) ->
         return False
 
 
+def db_upsert_user(
+    user_id: int,
+    username: str | None = None,
+    full_name: str | None = None,
+    points: int | None = None,
+) -> bool:
+    if not sb_enabled():
+        return False
+    current_points = points
+    if current_points is None:
+        existing = sb_req(
+            "GET",
+            "users",
+            params={"user_id": f"eq.{user_id}", "select": "points", "limit": "1"},
+        )
+        current_points = (
+            int(existing[0].get("points", 0))
+            if isinstance(existing, list) and existing
+            else 0
+        )
+    res = sb_req(
+        "POST",
+        "users",
+        params={"on_conflict": "user_id"},
+        json={
+            "user_id": user_id,
+            "username": username,
+            "full_name": full_name,
+            "points": current_points,
+        },
+    )
+    return res is not None
+
+
+def db_get_all_user_ids() -> list[int]:
+    if not sb_enabled():
+        return []
+    rows = sb_req("GET", "users", params={"select": "user_id"})
+    if not isinstance(rows, list):
+        return []
+    user_ids: list[int] = []
+    seen: set[int] = set()
+    for r in rows:
+        uid = r.get("user_id")
+        if uid is not None:
+            i_uid = int(uid)
+            if i_uid not in seen:
+                seen.add(i_uid)
+                user_ids.append(i_uid)
+    return user_ids
+
+
 def db_open_session_until(session_id: str, start_dt: datetime, end_dt: datetime) -> bool:
     if not sb_enabled():
         return False
@@ -245,33 +325,19 @@ def db_register_task(
         "sessions",
         params={"session_id": f"eq.{session_id}", "select": "status,ends_at"},
     )
-    if not isinstance(sess_rows, list) or not sess_rows or sess_rows[0].get("status") != "open":
+    if (
+        not isinstance(sess_rows, list)
+        or not sess_rows
+        or sess_rows[0].get("status") != "open"
+    ):
         return None
 
     sess_row = sess_rows[0]
-    ends_dt = parse_dt_cairo(sess_row.get("ends_at")) or (now_cairo() + timedelta(hours=3))
-
-    existing = sb_req(
-        "GET",
-        "users",
-        params={"user_id": f"eq.{user_id}", "select": "user_id,points", "limit": "1"},
-    )
-    current_points = (
-        int(existing[0].get("points", 0)) if isinstance(existing, list) and existing else 0
+    ends_dt = parse_dt_cairo(sess_row.get("ends_at")) or (
+        now_cairo() + timedelta(hours=3)
     )
 
-    user_saved = sb_req(
-        "POST",
-        "users",
-        params={"on_conflict": "user_id"},
-        json={
-            "user_id": user_id,
-            "username": username,
-            "full_name": full_name,
-            "points": current_points,
-        },
-    )
-    if user_saved is None:
+    if not db_upsert_user(user_id=user_id, username=username, full_name=full_name):
         return None
 
     joined_dt = now_cairo()
@@ -456,6 +522,44 @@ BLOCKS_3H = [
     (4, 0, 7, 0, "سهرة الفجر (7)"),
 ]
 
+DAILY_MOTIVATIONAL_MESSAGES = [
+    (
+        "🎯 <b>رسالة اليوم التحفيزية:</b>\n"
+        "حلمك مش هيتحقق بالفرجة أو التأجيل، حلمك مستنيك تسيب الموبايل وتقعد على مكتبك بجد. "
+        "افتكر تعب أهلك وصبرهم عليك، وكل ساعة بتذاكرها النهاردة بتقربك خطوة من اليوم اللي هترفع فيه راسهم. عافر وماتستسلمش! 💪🔥"
+    ),
+    (
+        "🔥 <b>رسالة اليوم التحفيزية:</b>\n"
+        "اللي بيوصلوا مش أكتر ناس ذكاءً، دول أكتر ناس كملوا لما الكسل والتشتت حاولوا يوقفوهم. "
+        "اقفل الموبايل، خليك قد كلمتك مع نفسك، واشتغل كأن النتيجة متوقفة على التزامك النهاردة. حلمك يستاهل! 🚀📚"
+    ),
+    (
+        "🌱 <b>رسالة اليوم التحفيزية:</b>\n"
+        "كل مرة بتحس فيها إنك تعبان أو عايز تأجل، بص لوش أهلك وشوف قد إيه بيتمنوا يشوفوك في المكان اللي تستحقه. "
+        "التعب مؤقت والفخر بيك هيفضل، قوم شد حيلك وابدأ ولو بتاسك واحد دلوقتي! 💯✨"
+    ),
+    (
+        "⚡ <b>رسالة اليوم التحفيزية:</b>\n"
+        "الوقت اللي بيعدي مابيرجعش، وكل دقيقة بتضيعها قدام الشاشات بتاخد من رصيد حلمك. "
+        "خليك بطل موقفك، سيب التليفون على جنب، وادخل المعسكر بعزيمة راجل قد المسؤولية! 🛡️📖"
+    ),
+    (
+        "🏆 <b>رسالة اليوم التحفيزية:</b>\n"
+        "مفيش حاجة بتيجي بالساهل، واللي بيتعب في الخفاء ربنا بيكرمه في العلن. "
+        "خلي التزامك ثابت، وافتكر إن تعبك النهاردة هو أمانة في رقبتك لنفسك ولأهلك. يلا عافر! 🔥🎯"
+    ),
+    (
+        "🧭 <b>رسالة اليوم التحفيزية:</b>\n"
+        "لو حسيت إن الطريق طويل، افتكر إنت بدأت ليه ومين اللي واقف في ضهرك من غير ما يطلب مقابل. "
+        "اقفل المشتتات، ركّز في هدفك، وخلي كل ساعة مذاكرة شهادة إنك قد التحدي! 💪🌟"
+    ),
+    (
+        "💎 <b>رسالة اليوم التحفيزية:</b>\n"
+        "الالتزام اليومي هو الفرق بين واحد بيحلم وواحد بيعيش الحلم. "
+        "سجل تاسكك، ابدأ فورًا، وخلي يومك ده يوم يليق بطموحك وتعب أهلك معاك! 🚀📚"
+    ),
+]
+
 
 def main_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
@@ -473,14 +577,125 @@ def main_menu_keyboard() -> InlineKeyboardMarkup:
     )
 
 
+def camp_channel_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    "مشاركة وتسجيل التاسك ✅", callback_data="join_session"
+                )
+            ]
+        ]
+    )
+
+
+def camp_dm_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    "🔥 سأشارك الآن وأسجل تاسكي", callback_data="join_session"
+                )
+            ],
+            [
+                InlineKeyboardButton("📌 تاسكي الحالي", callback_data="my_task"),
+                InlineKeyboardButton("🏆 نقاطي", callback_data="my_points"),
+            ],
+        ]
+    )
+
+
+def morning_adhkar_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    "✅ قرأتها", callback_data="morning_adhkar_done"
+                ),
+                InlineKeyboardButton(
+                    "📖 سأقرأها الآن", callback_data="morning_adhkar_later"
+                ),
+            ]
+        ]
+    )
+
+
+def evening_adhkar_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    "✅ قرأتها", callback_data="evening_adhkar_done"
+                ),
+                InlineKeyboardButton(
+                    "📖 سأقرأها الآن", callback_data="evening_adhkar_later"
+                ),
+            ]
+        ]
+    )
+
+
+def quran_ward_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    "✅ أتممت ورد القرآن", callback_data="quran_done"
+                ),
+                InlineKeyboardButton(
+                    "📌 سأقرأه في البريك القادم", callback_data="quran_later"
+                ),
+            ]
+        ]
+    )
+
+
 def build_camp_start_msg(title: str, start_dt: datetime, end_dt: datetime) -> str:
     return (
         f"🚨 <b>بدء {title} - 3 ساعات مكثفة!</b> 📚🔥\n"
         f"⏰ <b>الوقت:</b> من <b>{start_dt.strftime('%I:%M %p')}</b> إلى <b>{end_dt.strftime('%I:%M %p')}</b>.\n"
-        "📌 المعسكر مفتوح الآن؛ أي واحدة تدخل في أي وقت يُحسب وقتها من لحظة دخولها حتى نهاية المعسكر!\n"
-        "📌 اضغطي على الزر لتسجيل تاسكك في الخاص.\n\n"
+        "📌 المعسكر مفتوح الآن؛ أي طالب يدخل في أي وقت يُحسب وقته من لحظة دخوله حتى نهاية المعسكر.\n"
+        "📌 اضغط على الزر لتسجيل تاسكك في الخاص.\n\n"
         "🤲 اللهم إني أسألك فهم النبيين وحفظ المرسلين، اللهم لا سهل إلا ما جعلته سهلًا.\n"
         "ﷺ صلوا على النبي ﷺ"
+    )
+
+
+def build_camp_dm_push_msg(title: str, start_dt: datetime, end_dt: datetime) -> str:
+    return (
+        f"🚨 <b>{title} بدأ الآن!</b> 🔥\n"
+        f"⏰ المدة: من <b>{start_dt.strftime('%I:%M %p')}</b> إلى <b>{end_dt.strftime('%I:%M %p')}</b> (3 ساعات).\n\n"
+        "سيب الموبايل من إيدك واقفل أي تشتيت؛ حلمك يستاهل وتعب أهلك يستاهل إنك تعافر عشانه. "
+        "المعسكر شغال دلوقتي، ادخل وسجّل تاسكك وابدأ فورًا! 💪📚"
+    )
+
+
+def build_morning_adhkar_caption() -> str:
+    return (
+        "🌅 <b>أذكار الصباح</b> 🌿\n"
+        "ابدأ يومك بذكر الله وحفظه؛ هل قرأت أذكار الصباح ولا لسه؟"
+    )
+
+
+def build_evening_adhkar_caption() -> str:
+    return (
+        "🌙 <b>أذكار المساء</b> ✨\n"
+        "اختم يومك بذكر الله وحفظه؛ هل قرأت أذكار المساء ولا لسه؟"
+    )
+
+
+def build_quran_ward_msg() -> str:
+    return (
+        "📖 <b>ورد القرآن اليومي</b> ✨\n"
+        "وسط اليوم والضغط، خليك فاكر إن ورد القرآن هو اللي بيبارك في وقتك ويريّح قلبك.\n\n"
+        "هل خلصت ورد القرآن بتاعك النهاردة ولا لسه؟ لو لسه، خذ دقايق وابدأ بيه دلوقتي! 🌿"
+    )
+
+
+def build_salawat_dm_msg() -> str:
+    return (
+        "ﷺ <b>صلوا على النبي ﷺ</b>\n"
+        "اللهم صلِّ وسلم وبارك على سيدنا محمد وعلى آله وصحبه أجمعين. عطر وقتك بالصلاة عليه وكمل مذاكرتك ببركة. 🌿✨"
     )
 
 
@@ -523,15 +738,86 @@ def build_daily_top5_msg(day_dt: datetime, top_users: list[dict]) -> str:
         f"🌟 <b>أبطال الالتزام اليومي (أعلى 5) — {date_str}</b> 🌟\n"
         "الاستمرارية اليومية تصنع الفارق الكبير بإذن الله، وكل دقيقة مذاكرة تُبنى عليها قمة التفوق! 💪📚\n\n"
         f"{body}\n\n"
-        "✨ تحية لكل من التزمت وحاولت وأكملت، ومعسكر جديد بانتظار أبطال اليوم الجديد!\n"
+        "✨ تحية لكل من التزم وحاول وأكمل، ومعسكر جديد بانتظار أبطال اليوم الجديد!\n"
         "ﷺ صلوا على النبي ﷺ"
     )
+
+
+async def send_dm_to_all_users(
+    app: Application,
+    text: str,
+    reply_markup: InlineKeyboardMarkup | None = None,
+):
+    user_ids = db_get_all_user_ids()
+    if not user_ids:
+        return
+    for uid in user_ids:
+        try:
+            await app.bot.send_message(
+                chat_id=uid,
+                text=text,
+                parse_mode="HTML",
+                reply_markup=reply_markup,
+                disable_web_page_preview=True,
+            )
+        except Exception as exc:
+            logger.debug("Skipping DM to user %s: %s", uid, exc)
+        if DM_BROADCAST_DELAY_SEC > 0:
+            await asyncio.sleep(DM_BROADCAST_DELAY_SEC)
+
+
+async def send_photo_dm_to_all_users(
+    app: Application,
+    photo_source: str,
+    caption: str,
+    reply_markup: InlineKeyboardMarkup | None = None,
+):
+    user_ids = db_get_all_user_ids()
+    if not user_ids:
+        return
+
+    is_url = photo_source.startswith(("http://", "https://"))
+    local_path = Path(photo_source)
+    if not is_url and not local_path.exists():
+        logger.warning("Adhkar photo not found at path: %s", photo_source)
+        await send_dm_to_all_users(app, caption, reply_markup=reply_markup)
+        return
+
+    cached_file_id: str | None = None
+    for uid in user_ids:
+        try:
+            if is_url:
+                photo_arg = photo_source
+            elif cached_file_id:
+                photo_arg = cached_file_id
+            else:
+                photo_arg = local_path.read_bytes()
+
+            sent_msg = await app.bot.send_photo(
+                chat_id=uid,
+                photo=photo_arg,
+                caption=caption,
+                parse_mode="HTML",
+                reply_markup=reply_markup,
+            )
+            if not is_url and not cached_file_id and sent_msg and sent_msg.photo:
+                cached_file_id = sent_msg.photo[-1].file_id
+        except Exception as exc:
+            logger.debug("Skipping photo DM to user %s: %s", uid, exc)
+        if DM_BROADCAST_DELAY_SEC > 0:
+            await asyncio.sleep(DM_BROADCAST_DELAY_SEC)
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message or not update.effective_user:
         return
+    user = update.effective_user
     if update.effective_chat.type == "private":
+        db_upsert_user(
+            user_id=user.id,
+            username=user.username,
+            full_name=user.full_name,
+        )
         open_sess = db_get_open_session()
         if open_sess:
             ends_dt = parse_dt_cairo(open_sess.get("ends_at"))
@@ -552,10 +838,10 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
 
         welcome = (
-            "أهلاً بكِ في بوت المتابعة الخاص بدكتور عمر جمال 🌿✨\n\n"
+            "أهلًا بك في بوت المتابعة الخاص بدكتور عمر جمال 🌿✨\n\n"
             f"{status_line}\n"
             "• البوت يفتح ويغلق المعسكرات تلقائيًا كل 3 ساعات دون أي تدخل.\n"
-            "• انضمي في أي وقت أثناء فتح المعسكر وسجّلي تاسكك في الخاص."
+            "• انضم في أي وقت أثناء فتح المعسكر وسجّل تاسكك هنا في الخاص."
         )
         await update.message.reply_text(
             welcome,
@@ -571,12 +857,19 @@ async def on_join_btn(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not query or not query.from_user:
         return
 
-    if not await is_allowed_member(query.from_user.id, context):
+    user = query.from_user
+    if not await is_allowed_member(user.id, context):
         await query.answer(
             "عذرًا، هذا البوت مخصص للمشتركين في المتابعة فقط.",
             show_alert=True,
         )
         return
+
+    db_upsert_user(
+        user_id=user.id,
+        username=user.username,
+        full_name=user.full_name,
+    )
 
     open_sess = db_get_open_session()
     if not open_sess:
@@ -584,6 +877,10 @@ async def on_join_btn(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     ends_dt = parse_dt_cairo(open_sess.get("ends_at"))
+    if ends_dt and ends_dt <= now_cairo():
+        await query.answer("انتهى وقت المعسكر الحالي.", show_alert=True)
+        return
+
     if ends_dt:
         rem_mins = max(1, int((ends_dt - now_cairo()).total_seconds() // 60))
         time_note = (
@@ -591,19 +888,18 @@ async def on_join_btn(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"(الوقت المتبقي: <b>{format_duration_ar(rem_mins)}</b>).\n"
         )
     else:
-        time_note = "📌 المعسكر الحالي شغال وسيُحسب وقت مشاركتكِ حتى نهايته.\n"
+        time_note = "📌 المعسكر الحالي شغال وسيُحسب وقت مشاركتك حتى نهايته.\n"
 
-    user = query.from_user
     try:
         await context.bot.send_message(
             chat_id=user.id,
-            text=f"{time_note}اكتبي التاسك أو المادة التي ستذاكرينها الآن:",
+            text=f"{time_note}اكتب التاسك أو المادة التي ستذاكرها الآن:",
             parse_mode="HTML",
         )
-        await query.answer("تم إرسال تفاصيل المعسكر لكِ في الخاص لتسجيل التاسك.")
+        await query.answer("تم إرسال تفاصيل المعسكر لك في الخاص لتسجيل التاسك.")
     except Exception:
         await query.answer(
-            "افتحي محادثة البوت في الخاص أولًا واضغطي Start.", show_alert=True
+            "افتح محادثة البوت في الخاص أولًا واضغط Start.", show_alert=True
         )
 
 
@@ -628,7 +924,7 @@ async def on_my_task_btn(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
         await query.answer(f"تاسكك: {part['task_text']}{extra_info}", show_alert=True)
     else:
-        await query.answer("لم تسجلي تاسكًا في المعسكر الحالي بعد.", show_alert=True)
+        await query.answer("لم تسجّل تاسكًا في المعسكر الحالي بعد.", show_alert=True)
 
 
 async def on_my_points_btn(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -638,6 +934,31 @@ async def on_my_points_btn(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     pts = db_get_user_points(query.from_user.id)
     await query.answer(f"إجمالي نقاطك الحالية: {pts} نقطة", show_alert=True)
+
+
+async def on_adhkar_btn(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not query or not query.from_user or not query.data:
+        return
+
+    if query.data == "morning_adhkar_done":
+        await query.answer("بارك الله فيك، بداية صباحية موفقة ومباركة!", show_alert=True)
+    elif query.data == "morning_adhkar_later":
+        await query.answer("خذ دقايق واقرأ أذكار الصباح الآن قبل الانشغال.", show_alert=True)
+    elif query.data == "evening_adhkar_done":
+        await query.answer("تقبل الله منك وجعل مساءك طمأنينة وبركة!", show_alert=True)
+    elif query.data == "evening_adhkar_later":
+        await query.answer("خذ دقايق واقرأ أذكار المساء الآن قبل ما يضيع وقتها.", show_alert=True)
+
+
+async def on_quran_btn(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not query or not query.from_user:
+        return
+    if query.data == "quran_done":
+        await query.answer("تقبل الله منك وجعله نورًا لقلبك ووقتك!", show_alert=True)
+    else:
+        await query.answer("اجعل لوردك وقتًا ثابتًا ولا تؤجله للآخر.", show_alert=True)
 
 
 async def on_private_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -679,16 +1000,16 @@ async def on_private_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
         dur_label = format_duration_ar(info["remaining_mins"])
         await update.message.reply_text(
             f"✅ تم تسجيل تاسكك بنجاح في المعسكر:\n• {text}\n\n"
-            f"🕒 بداية مشاركتكِ: <b>{start_hm}</b>\n"
+            f"🕒 بداية مشاركتك: <b>{start_hm}</b>\n"
             f"🏁 نهاية المعسكر الحالي: <b>{end_hm}</b>\n"
-            f"⏱️ مدة مشاركتكِ في هذا المعسكر: <b>{dur_label}</b>\n"
+            f"⏱️ مدة مشاركتك في هذا المعسكر: <b>{dur_label}</b>\n"
             f"سيتم إضافة +{SESSION_POINTS} نقاط عند انتهاء المعسكر.",
             parse_mode="HTML",
             reply_markup=main_menu_keyboard(),
         )
     else:
         await update.message.reply_text(
-            "تعذر تسجيل التاسك الآن؛ حاولي مرة أخرى أو تأكدي من فتح المعسكر."
+            "تعذر تسجيل التاسك الآن؛ حاول مرة أخرى أو تأكد من فتح المعسكر."
         )
 
 
@@ -736,6 +1057,11 @@ async def scheduler_loop(app: Application):
     triggered_starts: set[str] = set()
     triggered_ends: set[str] = set()
     sent_daily_reports: set[str] = set()
+    sent_morning_adhkar: set[str] = set()
+    sent_evening_adhkar: set[str] = set()
+    sent_quran_ward: set[str] = set()
+    sent_daily_motivation: set[str] = set()
+    last_salawat_at: datetime | None = None
 
     await sync_current_block_on_startup(app, triggered_starts, triggered_ends)
 
@@ -756,6 +1082,33 @@ async def scheduler_loop(app: Application):
     elif now_init > report_trigger_init:
         sent_daily_reports.add(f"{now_init.strftime('%Y-%m-%d')}_daily_top5")
 
+    morning_adhkar_init = now_init.replace(
+        hour=MORNING_ADHKAR_HOUR, minute=MORNING_ADHKAR_MINUTE, second=0, microsecond=0
+    )
+    if now_init > morning_adhkar_init:
+        sent_morning_adhkar.add(f"{now_init.strftime('%Y-%m-%d')}_morning_adhkar")
+
+    evening_adhkar_init = now_init.replace(
+        hour=EVENING_ADHKAR_HOUR, minute=EVENING_ADHKAR_MINUTE, second=0, microsecond=0
+    )
+    if now_init > evening_adhkar_init:
+        sent_evening_adhkar.add(f"{now_init.strftime('%Y-%m-%d')}_evening_adhkar")
+
+    quran_init = now_init.replace(
+        hour=QURAN_WARD_HOUR, minute=QURAN_WARD_MINUTE, second=0, microsecond=0
+    )
+    if now_init > quran_init:
+        sent_quran_ward.add(f"{now_init.strftime('%Y-%m-%d')}_quran")
+
+    mot_init = now_init.replace(
+        hour=DAILY_MOTIVATION_HOUR,
+        minute=DAILY_MOTIVATION_MINUTE,
+        second=0,
+        microsecond=0,
+    )
+    if now_init > mot_init:
+        sent_daily_motivation.add(f"{now_init.strftime('%Y-%m-%d')}_motivation")
+
     logger.info(
         "Automatic 3h camp scheduler running on Cairo time: %s",
         now_cairo().strftime("%Y-%m-%d %H:%M:%S"),
@@ -773,7 +1126,14 @@ async def scheduler_loop(app: Application):
             k for k in triggered_ends if k.startswith((date_key, yesterday_key))
         }
         sent_daily_reports = {k for k in sent_daily_reports if k.startswith(date_key)}
+        sent_morning_adhkar = {k for k in sent_morning_adhkar if k.startswith(date_key)}
+        sent_evening_adhkar = {k for k in sent_evening_adhkar if k.startswith(date_key)}
+        sent_quran_ward = {k for k in sent_quran_ward if k.startswith(date_key)}
+        sent_daily_motivation = {
+            k for k in sent_daily_motivation if k.startswith(date_key)
+        }
 
+        # 1) تقرير أعلى 5 يوميًا
         report_trigger_dt = now.replace(
             hour=DAILY_REPORT_HOUR,
             minute=DAILY_REPORT_MINUTE,
@@ -795,8 +1155,92 @@ async def scheduler_loop(app: Application):
                 disable_web_page_preview=True,
             )
             sent_daily_reports.add(daily_key)
-            logger.info("Sent daily top-5 report for %s", target_day.strftime("%Y-%m-%d"))
+            logger.info(
+                "Sent daily top-5 report for %s", target_day.strftime("%Y-%m-%d")
+            )
 
+        # 2) صورة أذكار الصباح في الخاص مع أزرار تفاعلية
+        morning_adhkar_dt = now.replace(
+            hour=MORNING_ADHKAR_HOUR,
+            minute=MORNING_ADHKAR_MINUTE,
+            second=0,
+            microsecond=0,
+        )
+        morning_adhkar_key = f"{date_key}_morning_adhkar"
+        if now >= morning_adhkar_dt and morning_adhkar_key not in sent_morning_adhkar:
+            sent_morning_adhkar.add(morning_adhkar_key)
+            asyncio.create_task(
+                send_photo_dm_to_all_users(
+                    app,
+                    photo_source=MORNING_ADHKAR_PHOTO,
+                    caption=build_morning_adhkar_caption(),
+                    reply_markup=morning_adhkar_keyboard(),
+                )
+            )
+
+        # 3) صورة أذكار المساء في الخاص مع أزرار تفاعلية
+        evening_adhkar_dt = now.replace(
+            hour=EVENING_ADHKAR_HOUR,
+            minute=EVENING_ADHKAR_MINUTE,
+            second=0,
+            microsecond=0,
+        )
+        evening_adhkar_key = f"{date_key}_evening_adhkar"
+        if now >= evening_adhkar_dt and evening_adhkar_key not in sent_evening_adhkar:
+            sent_evening_adhkar.add(evening_adhkar_key)
+            asyncio.create_task(
+                send_photo_dm_to_all_users(
+                    app,
+                    photo_source=EVENING_ADHKAR_PHOTO,
+                    caption=build_evening_adhkar_caption(),
+                    reply_markup=evening_adhkar_keyboard(),
+                )
+            )
+
+        # 4) ورد القرآن وسط اليوم في الخاص
+        quran_dt = now.replace(
+            hour=QURAN_WARD_HOUR,
+            minute=QURAN_WARD_MINUTE,
+            second=0,
+            microsecond=0,
+        )
+        quran_key = f"{date_key}_quran"
+        if now >= quran_dt and quran_key not in sent_quran_ward:
+            sent_quran_ward.add(quran_key)
+            asyncio.create_task(
+                send_dm_to_all_users(
+                    app,
+                    build_quran_ward_msg(),
+                    reply_markup=quran_ward_keyboard(),
+                )
+            )
+
+        # 5) رسالة تحفيزية يومية متغيرة في الخاص
+        mot_dt = now.replace(
+            hour=DAILY_MOTIVATION_HOUR,
+            minute=DAILY_MOTIVATION_MINUTE,
+            second=0,
+            microsecond=0,
+        )
+        mot_key = f"{date_key}_motivation"
+        if now >= mot_dt and mot_key not in sent_daily_motivation:
+            sent_daily_motivation.add(mot_key)
+            day_ordinal = now.toordinal()
+            msg_text = DAILY_MOTIVATIONAL_MESSAGES[
+                day_ordinal % len(DAILY_MOTIVATIONAL_MESSAGES)
+            ]
+            asyncio.create_task(send_dm_to_all_users(app, msg_text))
+
+        # 6) تذكير دوري بالصلاة على النبي ﷺ في الخاص
+        if SALAWAT_INTERVAL_MINUTES > 0 and (
+            last_salawat_at is None
+            or (now - last_salawat_at).total_seconds()
+            >= SALAWAT_INTERVAL_MINUTES * 60
+        ):
+            last_salawat_at = now
+            asyncio.create_task(send_dm_to_all_users(app, build_salawat_dm_msg()))
+
+        # 7) معسكرات الـ 3 ساعات (بدء + إشعار خاص + نهاية ونتائج)
         for sh, sm, eh, em, title in BLOCKS_3H:
             start_dt, end_dt = resolve_block_window(now, sh, sm, eh, em)
             start_key = f"{start_dt.strftime('%Y-%m-%d_%H%M')}_start"
@@ -812,22 +1256,20 @@ async def scheduler_loop(app: Application):
                 active_session_id = sess_id
                 active_session_end = end_dt
 
-                keyboard = InlineKeyboardMarkup(
-                    [
-                        [
-                            InlineKeyboardButton(
-                                "مشاركة وتسجيل التاسك ✅",
-                                callback_data="join_session",
-                            )
-                        ]
-                    ]
-                )
                 await app.bot.send_message(
                     chat_id=CHAT_ID,
                     text=build_camp_start_msg(title, start_dt, end_dt),
                     parse_mode="HTML",
-                    reply_markup=keyboard,
+                    reply_markup=camp_channel_keyboard(),
                     disable_web_page_preview=True,
+                )
+
+                asyncio.create_task(
+                    send_dm_to_all_users(
+                        app,
+                        build_camp_dm_push_msg(title, start_dt, end_dt),
+                        reply_markup=camp_dm_keyboard(),
+                    )
                 )
 
             if (
@@ -859,6 +1301,15 @@ async def run_bot_async():
     app.add_handler(CallbackQueryHandler(on_join_btn, pattern="^join_session$"))
     app.add_handler(CallbackQueryHandler(on_my_task_btn, pattern="^my_task$"))
     app.add_handler(CallbackQueryHandler(on_my_points_btn, pattern="^my_points$"))
+    app.add_handler(
+        CallbackQueryHandler(
+            on_adhkar_btn,
+            pattern="^(morning_adhkar_done|morning_adhkar_later|evening_adhkar_done|evening_adhkar_later)$",
+        )
+    )
+    app.add_handler(
+        CallbackQueryHandler(on_quran_btn, pattern="^(quran_done|quran_later)$")
+    )
     app.add_handler(
         MessageHandler(
             filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, on_private_task
