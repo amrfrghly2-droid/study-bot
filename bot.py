@@ -609,6 +609,18 @@ def quran_ward_keyboard() -> InlineKeyboardMarkup:
     )
 
 
+def get_next_block_info(end_dt: datetime) -> tuple[str, datetime, int] | None:
+    for idx, (sh, sm, eh, em, title) in enumerate(BLOCKS_3H):
+        if (eh, em) == (end_dt.hour, end_dt.minute):
+            n_sh, n_sm, _, _, n_title = BLOCKS_3H[(idx + 1) % len(BLOCKS_3H)]
+            next_start = end_dt.replace(hour=n_sh, minute=n_sm, second=0, microsecond=0)
+            if next_start <= end_dt:
+                next_start = next_start + timedelta(days=1)
+            break_mins = max(1, int((next_start - end_dt).total_seconds() // 60))
+            return n_title, next_start, break_mins
+    return None
+
+
 def build_camp_start_msg(title: str, start_dt: datetime, end_dt: datetime) -> str:
     return (
         f"🚨 <b>بدء {title} - 3 ساعات مكثفة!</b> 📚🔥\n"
@@ -658,20 +670,48 @@ def build_salawat_dm_msg() -> str:
     )
 
 
-def build_camp_end_msg(title: str, results: list[dict] | None) -> str:
-    extra = ""
+def build_camp_end_msg(
+    title: str, results: list[dict] | None, end_dt: datetime | None = None
+) -> str:
+    ref_end = end_dt or now_cairo()
+    next_info = get_next_block_info(ref_end)
+    if next_info:
+        next_title, next_start, break_mins = next_info
+        break_line = (
+            f"☕ <b>البريك:</b> {format_duration_ar(break_mins)} لحد الساعة "
+            f"<b>{next_start.strftime('%I:%M %p')}</b> ونبدأ <b>{next_title}</b> بإذن الله."
+        )
+    else:
+        break_line = "☕ <b>البريك:</b> وقت راحة قصيرة ثم نستأنف المعسكر التالي بإذن الله."
+
     if results is not None:
         if results:
-            lines = [
-                f"• {r['name']} — {r['task_text']} | ⏱️ {r['duration_label']}"
-                for r in results
-            ]
-            extra = "\n\n📋 <b>المشاركون في المعسكر:</b>\n" + "\n".join(lines)
+            cards = []
+            for r in results:
+                cards.append(
+                    f"👤 <b>{r['name']}</b>\n"
+                    f"📝 التاسك: {r['task_text']}\n"
+                    f"⏱️ المدة: <b>{r['duration_label']}</b>"
+                )
+            participants_section = "\n\n──────────────\n".join(cards)
         else:
-            extra = "\n\n📋 <b>المشاركون في المعسكر:</b>\n• لا توجد مشاركات مسجلة."
+            participants_section = "• لا توجد مشاركات مسجلة في هذا المعسكر."
+    else:
+        participants_section = "• تعذر جلب قائمة المشاركات الآن."
+
+    closing_note = (
+        "💪 <b>يلا شدوا حيلكم ومستنيين منكم أكتر!</b>\n"
+        "الالتزام بالمواعيد اللي بتدخلوا فيها بيصنع فرق كبير، واللي مبدأش معانا يبدأ المرة الجاية ويكون قد حلمه. 🔥📚"
+    )
 
     return (
-        f"☕ <b>انتهى {title} - وقت البريك والملخص!</b> 🌿✨{extra}\n\n"
+        f"🔔 <b>انتهى {title}</b> 🌿✨\n"
+        f"{break_line}\n\n"
+        "📋 <b>المشاركون في المعسكر:</b>\n"
+        "──────────────\n"
+        f"{participants_section}\n"
+        "──────────────\n\n"
+        f"{closing_note}\n\n"
         "🤲 اللهم إني أستودعك ما قرأت وما حفظت فردّه إليّ عند حاجتي إليه.\n"
         "ﷺ صلوا على النبي ﷺ"
     )
@@ -1228,7 +1268,7 @@ async def scheduler_loop(app: Application):
                 results = db_close_session(sess_id)
                 await app.bot.send_message(
                     chat_id=CHAT_ID,
-                    text=build_camp_end_msg(title, results),
+                    text=build_camp_end_msg(title, results, end_dt=end_dt),
                     parse_mode="HTML",
                     disable_web_page_preview=True,
                 )
