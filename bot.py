@@ -45,7 +45,6 @@ elif SUPABASE_URL.endswith("/rest/v1/"):
 SUPABASE_URL = SUPABASE_URL.rstrip("/")
 
 SUPABASE_KEY = (os.getenv("SUPABASE_KEY") or "").strip()
-SESSION_POINTS = int((os.getenv("SESSION_POINTS") or "10").strip())
 DAILY_REPORT_HOUR = int((os.getenv("DAILY_REPORT_HOUR") or "0").strip())
 DAILY_REPORT_MINUTE = int((os.getenv("DAILY_REPORT_MINUTE") or "0").strip())
 ADMIN_USER_IDS = {
@@ -197,22 +196,9 @@ def db_upsert_user(
     user_id: int,
     username: str | None = None,
     full_name: str | None = None,
-    points: int | None = None,
 ) -> bool:
     if not sb_enabled():
         return False
-    current_points = points
-    if current_points is None:
-        existing = sb_req(
-            "GET",
-            "users",
-            params={"user_id": f"eq.{user_id}", "select": "points", "limit": "1"},
-        )
-        current_points = (
-            int(existing[0].get("points", 0))
-            if isinstance(existing, list) and existing
-            else 0
-        )
     res = sb_req(
         "POST",
         "users",
@@ -221,7 +207,6 @@ def db_upsert_user(
             "user_id": user_id,
             "username": username,
             "full_name": full_name,
-            "points": current_points,
         },
     )
     return res is not None
@@ -300,17 +285,6 @@ def db_get_user_participant(session_id: str, user_id: int) -> dict | None:
     return rows[0] if isinstance(rows, list) and rows else None
 
 
-def db_get_user_points(user_id: int) -> int:
-    if not sb_enabled():
-        return 0
-    rows = sb_req(
-        "GET",
-        "users",
-        params={"user_id": f"eq.{user_id}", "select": "points", "limit": "1"},
-    )
-    return int(rows[0].get("points", 0)) if isinstance(rows, list) and rows else 0
-
-
 def db_register_task(
     session_id: str,
     user_id: int,
@@ -365,7 +339,7 @@ def db_register_task(
     }
 
 
-def db_close_and_score(session_id: str, points_earned: int):
+def db_close_session(session_id: str):
     if not sb_enabled():
         return None
     sess_info = db_get_session_by_id(session_id)
@@ -394,18 +368,9 @@ def db_close_and_score(session_id: str, points_earned: int):
         u_rows = sb_req(
             "GET",
             "users",
-            params={"user_id": f"eq.{uid}", "select": "user_id,username,full_name,points"},
+            params={"user_id": f"eq.{uid}", "select": "user_id,username,full_name"},
         )
-        if not isinstance(u_rows, list) or not u_rows:
-            continue
-        u = u_rows[0]
-        new_points = int(u.get("points", 0)) + points_earned
-        sb_req(
-            "PATCH",
-            "users",
-            params={"user_id": f"eq.{uid}"},
-            json={"points": new_points},
-        )
+        u = u_rows[0] if isinstance(u_rows, list) and u_rows else {}
         name = (
             u.get("full_name")
             or (f"@{u['username']}" if u.get("username") else None)
@@ -420,15 +385,14 @@ def db_close_and_score(session_id: str, points_earned: int):
             {
                 "name": name,
                 "task_text": p["task_text"],
+                "duration_mins": duration_mins,
                 "duration_label": (
                     format_duration_ar(duration_mins) if duration_mins else "مدة الجلسة"
                 ),
-                "earned": points_earned,
-                "total_points": new_points,
             }
         )
 
-    results.sort(key=lambda x: x["total_points"], reverse=True)
+    results.sort(key=lambda x: x["duration_mins"], reverse=True)
     return results
 
 
@@ -463,7 +427,7 @@ def db_get_daily_top_users(target_day: datetime, limit: int = 5) -> list[dict]:
     users_rows = sb_req(
         "GET",
         "users",
-        params={"select": "user_id,username,full_name,points"},
+        params={"select": "user_id,username,full_name"},
     )
     users_map: dict[int, dict] = {}
     if isinstance(users_rows, list):
@@ -490,7 +454,6 @@ def db_get_daily_top_users(target_day: datetime, limit: int = 5) -> list[dict]:
             or (f"@{u['username']}" if u.get("username") else None)
             or str(uid)
         )
-        total_pts = int(u.get("points", 0))
 
         if uid not in totals_by_user:
             totals_by_user[uid] = {
@@ -498,15 +461,13 @@ def db_get_daily_top_users(target_day: datetime, limit: int = 5) -> list[dict]:
                 "name": name,
                 "minutes": 0,
                 "sessions_count": 0,
-                "total_points": total_pts,
             }
         totals_by_user[uid]["minutes"] += mins
         totals_by_user[uid]["sessions_count"] += 1
-        totals_by_user[uid]["total_points"] = total_pts
 
     ranked = sorted(
         totals_by_user.values(),
-        key=lambda item: (item["minutes"], item["total_points"]),
+        key=lambda item: (item["minutes"], item["sessions_count"]),
         reverse=True,
     )
     return ranked[:limit]
@@ -571,7 +532,6 @@ def main_menu_keyboard() -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton("📌 تاسكي ووقتي الحالي", callback_data="my_task"),
-                InlineKeyboardButton("🏆 نقاطي الحالية", callback_data="my_points"),
             ],
         ]
     )
@@ -599,7 +559,6 @@ def camp_dm_keyboard() -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton("📌 تاسكي الحالي", callback_data="my_task"),
-                InlineKeyboardButton("🏆 نقاطي", callback_data="my_points"),
             ],
         ]
     )
@@ -704,15 +663,15 @@ def build_camp_end_msg(title: str, results: list[dict] | None) -> str:
     if results is not None:
         if results:
             lines = [
-                f"• {r['name']} — {r['task_text']} | ⏱️ {r['duration_label']} (+{r['earned']} | الإجمالي: {r['total_points']})"
+                f"• {r['name']} — {r['task_text']} | ⏱️ {r['duration_label']}"
                 for r in results
             ]
-            extra = "\n\n🏆 <b>نتائج المعسكر:</b>\n" + "\n".join(lines)
+            extra = "\n\n📋 <b>المشاركون في المعسكر:</b>\n" + "\n".join(lines)
         else:
-            extra = "\n\n🏆 <b>نتائج المعسكر:</b>\n• لا توجد مشاركات مسجلة."
+            extra = "\n\n📋 <b>المشاركون في المعسكر:</b>\n• لا توجد مشاركات مسجلة."
 
     return (
-        f"☕ <b>انتهى {title} - وقت البريك والنتائج!</b> 🌿✨{extra}\n\n"
+        f"☕ <b>انتهى {title} - وقت البريك والملخص!</b> 🌿✨{extra}\n\n"
         "🤲 اللهم إني أستودعك ما قرأت وما حفظت فردّه إليّ عند حاجتي إليه.\n"
         "ﷺ صلوا على النبي ﷺ"
     )
@@ -730,7 +689,7 @@ def build_daily_top5_msg(day_dt: datetime, top_users: list[dict]) -> str:
             medal = medals[idx] if idx < len(medals) else f"{idx + 1}."
             dur_str = format_duration_ar(u["minutes"])
             lines.append(
-                f"{medal} <b>{u['name']}</b> — ⏱️ <b>{dur_str}</b> | 🏆 النقاط: <b>{u['total_points']}</b>"
+                f"{medal} <b>{u['name']}</b> — ⏱️ <b>{dur_str}</b>"
             )
         body = "\n".join(lines)
 
@@ -927,15 +886,6 @@ async def on_my_task_btn(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer("لم تسجّل تاسكًا في المعسكر الحالي بعد.", show_alert=True)
 
 
-async def on_my_points_btn(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    if not query or not query.from_user:
-        return
-
-    pts = db_get_user_points(query.from_user.id)
-    await query.answer(f"إجمالي نقاطك الحالية: {pts} نقطة", show_alert=True)
-
-
 async def on_adhkar_btn(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if not query or not query.from_user or not query.data:
@@ -1002,8 +952,7 @@ async def on_private_task(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"✅ تم تسجيل تاسكك بنجاح في المعسكر:\n• {text}\n\n"
             f"🕒 بداية مشاركتك: <b>{start_hm}</b>\n"
             f"🏁 نهاية المعسكر الحالي: <b>{end_hm}</b>\n"
-            f"⏱️ مدة مشاركتك في هذا المعسكر: <b>{dur_label}</b>\n"
-            f"سيتم إضافة +{SESSION_POINTS} نقاط عند انتهاء المعسكر.",
+            f"⏱️ مدة مشاركتك في هذا المعسكر: <b>{dur_label}</b>",
             parse_mode="HTML",
             reply_markup=main_menu_keyboard(),
         )
@@ -1133,7 +1082,6 @@ async def scheduler_loop(app: Application):
             k for k in sent_daily_motivation if k.startswith(date_key)
         }
 
-        # 1) تقرير أعلى 5 يوميًا
         report_trigger_dt = now.replace(
             hour=DAILY_REPORT_HOUR,
             minute=DAILY_REPORT_MINUTE,
@@ -1159,7 +1107,6 @@ async def scheduler_loop(app: Application):
                 "Sent daily top-5 report for %s", target_day.strftime("%Y-%m-%d")
             )
 
-        # 2) صورة أذكار الصباح في الخاص مع أزرار تفاعلية
         morning_adhkar_dt = now.replace(
             hour=MORNING_ADHKAR_HOUR,
             minute=MORNING_ADHKAR_MINUTE,
@@ -1178,7 +1125,6 @@ async def scheduler_loop(app: Application):
                 )
             )
 
-        # 3) صورة أذكار المساء في الخاص مع أزرار تفاعلية
         evening_adhkar_dt = now.replace(
             hour=EVENING_ADHKAR_HOUR,
             minute=EVENING_ADHKAR_MINUTE,
@@ -1197,7 +1143,6 @@ async def scheduler_loop(app: Application):
                 )
             )
 
-        # 4) ورد القرآن وسط اليوم في الخاص
         quran_dt = now.replace(
             hour=QURAN_WARD_HOUR,
             minute=QURAN_WARD_MINUTE,
@@ -1215,7 +1160,6 @@ async def scheduler_loop(app: Application):
                 )
             )
 
-        # 5) رسالة تحفيزية يومية متغيرة في الخاص
         mot_dt = now.replace(
             hour=DAILY_MOTIVATION_HOUR,
             minute=DAILY_MOTIVATION_MINUTE,
@@ -1231,7 +1175,6 @@ async def scheduler_loop(app: Application):
             ]
             asyncio.create_task(send_dm_to_all_users(app, msg_text))
 
-        # 6) تذكير دوري بالصلاة على النبي ﷺ في الخاص
         if SALAWAT_INTERVAL_MINUTES > 0 and (
             last_salawat_at is None
             or (now - last_salawat_at).total_seconds()
@@ -1240,7 +1183,6 @@ async def scheduler_loop(app: Application):
             last_salawat_at = now
             asyncio.create_task(send_dm_to_all_users(app, build_salawat_dm_msg()))
 
-        # 7) معسكرات الـ 3 ساعات (بدء + إشعار خاص + نهاية ونتائج)
         for sh, sm, eh, em, title in BLOCKS_3H:
             start_dt, end_dt = resolve_block_window(now, sh, sm, eh, em)
             start_key = f"{start_dt.strftime('%Y-%m-%d_%H%M')}_start"
@@ -1283,7 +1225,7 @@ async def scheduler_loop(app: Application):
                     active_session_id = None
                     active_session_end = None
 
-                results = db_close_and_score(sess_id, SESSION_POINTS)
+                results = db_close_session(sess_id)
                 await app.bot.send_message(
                     chat_id=CHAT_ID,
                     text=build_camp_end_msg(title, results),
@@ -1300,7 +1242,6 @@ async def run_bot_async():
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CallbackQueryHandler(on_join_btn, pattern="^join_session$"))
     app.add_handler(CallbackQueryHandler(on_my_task_btn, pattern="^my_task$"))
-    app.add_handler(CallbackQueryHandler(on_my_points_btn, pattern="^my_points$"))
     app.add_handler(
         CallbackQueryHandler(
             on_adhkar_btn,
